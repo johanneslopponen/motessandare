@@ -1,4 +1,4 @@
-use crate::engine::MeterLevel;
+use crate::engine::{LiveStatus, MeterLevel};
 use crate::feedback;
 use crate::listener_stats::{
     ConnectionProbeStatus, ConnectionTester, ListenerStats, MountStatus, StatsTarget,
@@ -23,6 +23,8 @@ const MASTER_DETAIL_LEFT_WIDTH: f32 = 920.0;
 const MASTER_DETAIL_RIGHT_WIDTH: f32 = 1160.0;
 const FORM_MAX_WIDTH: f32 = 720.0;
 const OVERVIEW_MAX_WIDTH: f32 = 820.0;
+const OVERVIEW_COLUMN_GAP: f32 = 12.0;
+const MIN_CARD_WIDTH: f32 = 460.0;
 
 const FONT_CAPTION: f32 = 12.0;
 const FONT_BODY: f32 = 13.5;
@@ -125,7 +127,7 @@ impl Palette {
                 btn_disabled_border: Color32::from_rgb(38, 49, 66),
                 stream_accent: Color32::from_rgb(45, 212, 191),
                 stream_active_bg: Color32::from_rgb(15, 118, 110),
-                stream_active_hover: Color32::from_rgb(13, 148, 136),
+                stream_active_hover: Color32::from_rgb(17, 94, 89),
                 stream_active_border: Color32::from_rgb(45, 212, 191),
                 stream_pill_bg: Color32::from_rgb(17, 56, 56),
                 record_accent: Color32::from_rgb(248, 113, 113),
@@ -174,18 +176,18 @@ impl Palette {
                 btn_border_hover: Color32::from_rgb(148, 163, 184),
                 btn_disabled_bg: Color32::from_rgb(241, 245, 249),
                 btn_disabled_border: Color32::from_rgb(226, 232, 240),
-                stream_accent: Color32::from_rgb(13, 148, 136),
-                stream_active_bg: Color32::from_rgb(13, 148, 136),
-                stream_active_hover: Color32::from_rgb(15, 118, 110),
-                stream_active_border: Color32::from_rgb(15, 118, 110),
+                stream_accent: Color32::from_rgb(15, 118, 110),
+                stream_active_bg: Color32::from_rgb(15, 118, 110),
+                stream_active_hover: Color32::from_rgb(17, 94, 89),
+                stream_active_border: Color32::from_rgb(17, 94, 89),
                 stream_pill_bg: Color32::from_rgb(204, 251, 241),
-                record_accent: Color32::from_rgb(220, 38, 38),
+                record_accent: Color32::from_rgb(185, 28, 28),
                 record_active_bg: Color32::from_rgb(220, 38, 38),
                 record_active_hover: Color32::from_rgb(185, 28, 28),
                 record_active_border: Color32::from_rgb(185, 28, 28),
                 record_pill_bg: Color32::from_rgb(254, 226, 226),
-                warning: Color32::from_rgb(180, 83, 9),
-                danger: Color32::from_rgb(220, 38, 38),
+                warning: Color32::from_rgb(146, 64, 14),
+                danger: Color32::from_rgb(185, 28, 28),
                 warn_pill_bg: Color32::from_rgb(254, 243, 199),
                 warn_pill_border: Color32::from_rgb(217, 119, 6),
                 danger_pill_bg: Color32::from_rgb(254, 226, 226),
@@ -193,12 +195,12 @@ impl Palette {
                 segmented_bg: Color32::from_rgb(226, 232, 240),
                 meter_track: Color32::from_rgb(226, 232, 240),
                 meter_border: Color32::from_rgb(203, 213, 225),
-                meter_ok: Color32::from_rgb(13, 148, 136),
-                meter_warn: Color32::from_rgb(217, 119, 6),
-                meter_peak: Color32::from_rgb(220, 38, 38),
-                tab_active_bg: Color32::from_rgb(13, 148, 136),
+                meter_ok: Color32::from_rgb(15, 118, 110),
+                meter_warn: Color32::from_rgb(180, 83, 9),
+                meter_peak: Color32::from_rgb(185, 28, 28),
+                tab_active_bg: Color32::from_rgb(15, 118, 110),
                 tab_active_fg: Color32::from_rgb(255, 255, 255),
-                tab_active_border: Color32::from_rgb(15, 118, 110),
+                tab_active_border: Color32::from_rgb(17, 94, 89),
                 card_shadow: Shadow {
                     offset: [0, 1],
                     blur: 4,
@@ -212,6 +214,7 @@ impl Palette {
 
 #[derive(Clone, Copy)]
 enum Icon {
+    Warning,
     Help,
     ListenerStats,
     Theme,
@@ -322,6 +325,95 @@ impl SaveState {
     fn due(&self, now: Instant) -> bool {
         matches!(self, Self::Pending(deadline) if now >= *deadline)
     }
+}
+
+/// What listeners get, as opposed to whether the operator has pressed start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamState {
+    Sending,
+    /// Some destinations receive audio and at least one has a fault.
+    Partial,
+    /// No destination has failed or received audio yet.
+    Connecting,
+    /// No destination receives audio.
+    Lost,
+}
+
+impl StreamState {
+    fn of(live: &LiveStatus) -> Self {
+        let fault = live
+            .targets
+            .iter()
+            .any(|target| matches!(target.detail, OutputStatus::Problem(_)));
+        match (live.connected > 0, fault) {
+            (true, false) => Self::Sending,
+            (true, true) => Self::Partial,
+            (false, false) => Self::Connecting,
+            (false, true) => Self::Lost,
+        }
+    }
+
+    fn label(self, live: &LiveStatus) -> String {
+        let elapsed = format_hms(live.stream_elapsed);
+        match self {
+            Self::Sending => format!("Sänder · {elapsed}"),
+            Self::Partial => format!(
+                "Sänder till {} av {} · {elapsed}",
+                live.connected,
+                live.targets.len()
+            ),
+            Self::Connecting => "Ansluter…".to_owned(),
+            Self::Lost => "Ingen sändning · försöker igen".to_owned(),
+        }
+    }
+
+    fn accent(self, palette: Palette) -> Color32 {
+        match self {
+            Self::Sending => palette.stream_accent,
+            Self::Connecting => palette.text_secondary,
+            Self::Partial | Self::Lost => palette.warning,
+        }
+    }
+
+    fn border(self, palette: Palette) -> Color32 {
+        match self {
+            Self::Sending => palette.stream_active_border,
+            Self::Connecting => palette.pill_border,
+            Self::Partial | Self::Lost => palette.warn_pill_border,
+        }
+    }
+
+    fn pill(self, ui: &mut EguiUi, live: &LiveStatus, palette: Palette) {
+        let bg = match self {
+            Self::Sending => palette.stream_pill_bg,
+            Self::Connecting => palette.pill_bg,
+            Self::Partial | Self::Lost => palette.warn_pill_bg,
+        };
+        let accent = self.accent(palette);
+        dot_pill(
+            ui,
+            &self.label(live),
+            accent,
+            bg,
+            self.border(palette),
+            accent,
+        );
+    }
+}
+
+fn recording_label(live: &LiveStatus) -> String {
+    format!("Spelar in · {}", format_hms(live.elapsed))
+}
+
+fn recording_pill(ui: &mut EguiUi, live: &LiveStatus, palette: Palette) {
+    dot_pill(
+        ui,
+        &recording_label(live),
+        palette.record_accent,
+        palette.record_pill_bg,
+        palette.record_active_border,
+        palette.record_accent,
+    );
 }
 
 /// A double-click must not start an output and stop it again straight away.
@@ -819,7 +911,7 @@ impl Ui {
                                                 ui.label(
                                                     RichText::new("Ej aktiv på servern")
                                                         .size(FONT_CAPTION)
-                                                        .color(palette.text_disabled),
+                                                        .color(palette.text_secondary),
                                                 );
                                             }
                                             MountStatus::Unavailable(err) => {
@@ -955,6 +1047,7 @@ impl Ui {
                             let recording = self.engine.recording(source.id);
                             let present = self.engine.present(source.id);
                             let live = self.engine.live_status(source.id);
+                            let stream_state = StreamState::of(&live);
                             let mut levels = self.engine.levels(source.id);
                             if !present {
                                 for level in &mut levels {
@@ -986,7 +1079,7 @@ impl Ui {
                                         let dot_color = if recording {
                                             palette.record_accent
                                         } else if streaming {
-                                            palette.stream_accent
+                                            stream_state.accent(palette)
                                         } else if present {
                                             palette.text_secondary
                                         } else {
@@ -1011,12 +1104,10 @@ impl Ui {
                                         );
                                     });
 
-                                    let subtitle = if streaming && live.connected > 0 {
-                                        format!("Sänder {}", format_hms(live.stream_elapsed))
+                                    let subtitle = if streaming {
+                                        stream_state.label(&live)
                                     } else if recording {
-                                        format!("Spelar in {}", format_hms(live.elapsed))
-                                    } else if streaming {
-                                        "Ansluter…".to_owned()
+                                        recording_label(&live)
                                     } else if present {
                                         "Redo".to_owned()
                                     } else if source.device.is_empty() {
@@ -1028,7 +1119,7 @@ impl Ui {
                                         RichText::new(subtitle)
                                             .size(11.5)
                                             .color(if streaming {
-                                                palette.stream_accent
+                                                stream_state.accent(palette)
                                             } else if recording {
                                                 palette.record_accent
                                             } else {
@@ -1116,176 +1207,218 @@ impl Ui {
                     .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(ui, |ui| {
-                ui.label(strong_text(
-                    "Live-kontroll",
-                    FONT_TITLE_S,
-                    palette.text_primary,
-                ));
-                ui.label(
-                    RichText::new(source.display_name())
-                        .size(FONT_CAPTION)
-                        .color(palette.text_secondary),
-                );
-                ui.add_space(SPACE_M);
-
-                // Vertical stereo / mono broadcast meter
-                card_frame(palette, palette.card_border)
-                    .inner_margin(Margin::symmetric(10, 12))
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        vertical_stereo_meter(ui, &levels[..if stereo { 2 } else { 1 }], palette);
-                        ui.add_space(SPACE_S);
-                        let peak_signal = if stereo {
-                            levels[0].signal.max(levels[1].signal)
-                        } else {
-                            levels[0].signal
-                        };
-                        let db_text = format_dbfs(peak_signal);
-                        ui.vertical_centered(|ui| {
-                            ui.label(strong_text(db_text, 18.0, palette.text_primary));
-                        });
-                        for (channel, level) in
-                            levels.iter().take(if stereo { 2 } else { 1 }).enumerate()
-                        {
-                            if level.clipped {
-                                let label = if stereo && channel == 0 {
-                                    "Klippning V · Återställ"
-                                } else if stereo {
-                                    "Klippning H · Återställ"
+                        ui.label(strong_text(
+                            "Live-kontroll",
+                            FONT_TITLE_S,
+                            palette.text_primary,
+                        ));
+                        ui.label(
+                            RichText::new(source.display_name())
+                                .size(FONT_CAPTION)
+                                .color(palette.text_secondary),
+                        );
+                        ui.add_space(SPACE_M);
+
+                        // Vertical stereo / mono broadcast meter
+                        card_frame(palette, palette.card_border)
+                            .inner_margin(Margin::symmetric(10, 12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                vertical_stereo_meter(
+                                    ui,
+                                    &levels[..if stereo { 2 } else { 1 }],
+                                    palette,
+                                );
+                                ui.add_space(SPACE_S);
+                                let peak_signal = if stereo {
+                                    levels[0].signal.max(levels[1].signal)
                                 } else {
-                                    "Klippning · Återställ"
+                                    levels[0].signal
                                 };
-                                ui.add_space(4.0);
-                                if compact_button(ui, label, true, Some(palette.danger), palette)
-                                    .clicked()
+                                let db_text = format_dbfs(peak_signal);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(strong_text(db_text, 18.0, palette.text_primary));
+                                });
+                                for (channel, level) in
+                                    levels.iter().take(if stereo { 2 } else { 1 }).enumerate()
                                 {
-                                    reset_clip_channel = Some(channel);
+                                    if level.clipped {
+                                        let label = if stereo && channel == 0 {
+                                            "Klippning V · Återställ"
+                                        } else if stereo {
+                                            "Klippning H · Återställ"
+                                        } else {
+                                            "Klippning · Återställ"
+                                        };
+                                        ui.add_space(4.0);
+                                        if compact_button(
+                                            ui,
+                                            label,
+                                            true,
+                                            Some(palette.danger),
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            reset_clip_channel = Some(channel);
+                                        }
+                                    }
+                                }
+                            });
+
+                        ui.add_space(SPACE_M);
+
+                        // Stacked live action buttons
+                        let stream_enabled =
+                            streaming || (!source.device.is_empty() && dest_count > 0);
+                        let stream_reason =
+                            source_stream_disabled_reason(&source, dest_count, streaming);
+                        let (stream_icon, stream_label, stream_variant) = if streaming {
+                            (Icon::Stop, "Stoppa sändning", ButtonVariant::StreamActive)
+                        } else {
+                            (Icon::Broadcast, "Starta sändning", ButtonVariant::Neutral)
+                        };
+                        if with_disabled_reason(
+                            full_width_action_button(
+                                ui,
+                                stream_icon,
+                                stream_label,
+                                stream_enabled,
+                                palette.stream_accent,
+                                stream_variant,
+                                palette,
+                            ),
+                            stream_enabled,
+                            stream_reason,
+                        )
+                        .toggled()
+                        {
+                            toggle_stream = true;
+                        }
+
+                        ui.add_space(6.0);
+
+                        let record_enabled = recording
+                            || (!source.device.is_empty()
+                                && !source.recording.folder.trim().is_empty());
+                        let record_reason = source_record_disabled_reason(&source, recording);
+                        let (record_icon, record_label, record_variant) = if recording {
+                            (Icon::Stop, "Stoppa inspelning", ButtonVariant::RecordActive)
+                        } else {
+                            (Icon::Record, "Starta inspelning", ButtonVariant::Neutral)
+                        };
+                        if with_disabled_reason(
+                            full_width_action_button(
+                                ui,
+                                record_icon,
+                                record_label,
+                                record_enabled,
+                                palette.record_accent,
+                                record_variant,
+                                palette,
+                            ),
+                            record_enabled,
+                            record_reason,
+                        )
+                        .toggled()
+                        {
+                            toggle_record = true;
+                        }
+
+                        if streaming || recording {
+                            ui.add_space(SPACE_M);
+                            if streaming {
+                                StreamState::of(&live).pill(ui, &live, palette);
+                            }
+                            if recording {
+                                recording_pill(ui, &live, palette);
+                            }
+                        }
+                        ui.add_space(SPACE_M);
+                        source_status_notices(
+                            ui,
+                            &self.engine,
+                            &source,
+                            streaming,
+                            recording,
+                            &live,
+                            palette,
+                        );
+
+                        // Active destination & listener summary
+                        if !source.destination_ids.is_empty() {
+                            ui.add_space(SPACE_L);
+                            ui.label(
+                                RichText::new("Destinationer")
+                                    .size(FONT_CAPTION)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.add_space(4.0);
+                            for dest_id in &source.destination_ids {
+                                if let Some(pos) = self
+                                    .settings
+                                    .destinations
+                                    .iter()
+                                    .position(|d| d.id == *dest_id)
+                                {
+                                    let dest = &self.settings.destinations[pos];
+                                    let target_status = live
+                                        .targets
+                                        .iter()
+                                        .find(|ts| ts.destination_id == *dest_id);
+                                    let listener_text = targets
+                                        .get(pos)
+                                        .and_then(|t| t.as_ref().ok())
+                                        .and_then(|t| match self.listener_stats.status(t) {
+                                            MountStatus::Listed(c) => c.current,
+                                            _ => None,
+                                        })
+                                        .map(|n| format!(" · {n} lyssnare"))
+                                        .unwrap_or_default();
+                                    let (dot, bg, border, fg) = match target_status {
+                                        Some(ts)
+                                            if ts.sending
+                                                && matches!(
+                                                    ts.detail,
+                                                    OutputStatus::Progress(_)
+                                                ) =>
+                                        {
+                                            (
+                                                palette.stream_accent,
+                                                palette.stream_pill_bg,
+                                                palette.stream_active_border,
+                                                palette.stream_accent,
+                                            )
+                                        }
+                                        Some(_) => (
+                                            palette.warning,
+                                            palette.warn_pill_bg,
+                                            palette.warn_pill_border,
+                                            palette.warning,
+                                        ),
+                                        None => (
+                                            palette.text_disabled,
+                                            palette.pill_bg,
+                                            palette.pill_border,
+                                            palette.text_secondary,
+                                        ),
+                                    };
+                                    dot_pill(
+                                        ui,
+                                        &format!("{}{}", dest.display_name(), listener_text),
+                                        dot,
+                                        bg,
+                                        border,
+                                        fg,
+                                    );
+                                    ui.add_space(4.0);
                                 }
                             }
                         }
                     });
-
-                ui.add_space(SPACE_M);
-
-                // Stacked live action buttons
-                let stream_enabled = streaming || (!source.device.is_empty() && dest_count > 0);
-                let stream_reason = source_stream_disabled_reason(&source, dest_count, streaming);
-                let (stream_icon, stream_label, stream_variant) = if streaming {
-                    (Icon::Stop, "Stoppa sändning", ButtonVariant::StreamActive)
-                } else {
-                    (Icon::Broadcast, "Starta sändning", ButtonVariant::Neutral)
-                };
-                if with_disabled_reason(
-                    full_width_action_button(
-                        ui,
-                        stream_icon,
-                        stream_label,
-                        stream_enabled,
-                        palette.stream_accent,
-                        stream_variant,
-                        palette,
-                    ),
-                    stream_enabled,
-                    stream_reason,
-                )
-                .toggled()
-                {
-                    toggle_stream = true;
-                }
-
-                ui.add_space(6.0);
-
-                let record_enabled = recording
-                    || (!source.device.is_empty() && !source.recording.folder.trim().is_empty());
-                let record_reason = source_record_disabled_reason(&source, recording);
-                let (record_icon, record_label, record_variant) = if recording {
-                    (Icon::Stop, "Stoppa inspelning", ButtonVariant::RecordActive)
-                } else {
-                    (Icon::Record, "Starta inspelning", ButtonVariant::Neutral)
-                };
-                if with_disabled_reason(
-                    full_width_action_button(
-                        ui,
-                        record_icon,
-                        record_label,
-                        record_enabled,
-                        palette.record_accent,
-                        record_variant,
-                        palette,
-                    ),
-                    record_enabled,
-                    record_reason,
-                )
-                .toggled()
-                {
-                    toggle_record = true;
-                }
-
-                // Active destination & listener summary
-                if !source.destination_ids.is_empty() {
-                    ui.add_space(SPACE_L);
-                    ui.label(
-                        RichText::new("Destinationer")
-                            .size(FONT_CAPTION)
-                            .color(palette.text_secondary),
-                    );
-                    ui.add_space(4.0);
-                    for dest_id in &source.destination_ids {
-                        if let Some(pos) = self
-                            .settings
-                            .destinations
-                            .iter()
-                            .position(|d| d.id == *dest_id)
-                        {
-                            let dest = &self.settings.destinations[pos];
-                            let target_status =
-                                live.targets.iter().find(|ts| ts.destination_id == *dest_id);
-                            let listener_text = targets
-                                .get(pos)
-                                .and_then(|t| t.as_ref().ok())
-                                .and_then(|t| match self.listener_stats.status(t) {
-                                    MountStatus::Listed(c) => c.current,
-                                    _ => None,
-                                })
-                                .map(|n| format!(" · {n} lyssnare"))
-                                .unwrap_or_default();
-                            let (dot, bg, border, fg) = match target_status {
-                                Some(ts)
-                                    if ts.sending
-                                        && matches!(ts.detail, OutputStatus::Progress(_)) =>
-                                {
-                                    (
-                                        palette.stream_accent,
-                                        palette.stream_pill_bg,
-                                        palette.stream_active_border,
-                                        palette.stream_accent,
-                                    )
-                                }
-                                Some(_) => (
-                                    palette.warning,
-                                    palette.warn_pill_bg,
-                                    palette.warn_pill_border,
-                                    palette.warning,
-                                ),
-                                None => (
-                                    palette.text_disabled,
-                                    palette.pill_bg,
-                                    palette.pill_border,
-                                    palette.text_secondary,
-                                ),
-                            };
-                            dot_pill(
-                                ui,
-                                &format!("{}{}", dest.display_name(), listener_text),
-                                dot,
-                                bg,
-                                border,
-                                fg,
-                            );
-                            ui.add_space(4.0);
-                        }
-                    }
-                }
             });
 
         if let Some(channel) = reset_clip_channel {
@@ -1626,6 +1759,24 @@ impl Ui {
             .iter()
             .filter(|source| self.engine.recording(source.id))
             .count();
+        // A started stream only counts once a server actually receives it.
+        let live_streams: Vec<_> = self
+            .settings
+            .sources
+            .iter()
+            .filter(|source| self.engine.streaming(source.id))
+            .map(|source| self.engine.live_status(source.id))
+            .collect();
+        let sending_count = live_streams
+            .iter()
+            .filter(|live| live.connected > 0)
+            .count();
+        let stream_fault = live_streams.iter().any(|live| {
+            matches!(
+                StreamState::of(live),
+                StreamState::Partial | StreamState::Lost
+            )
+        });
         let can_start_streams = self.settings.sources.iter().any(|source| {
             !source.device.is_empty()
                 && !source
@@ -1787,9 +1938,15 @@ impl Ui {
                     ui,
                     recording_count,
                     total_sources,
-                    palette.record_accent,
-                    palette,
-                );
+                    if recording_count > 0 {
+                        palette.record_accent
+                    } else {
+                        palette.text_secondary
+                    },
+                )
+                .on_hover_text(format!(
+                    "{recording_count} av {total_sources} ljudkällor spelas in"
+                ));
                 let (record_start, record_stop) = header_pill(ui, "record-pill", palette, |ui| {
                     let start = with_disabled_reason(
                         icon_button(
@@ -1830,11 +1987,19 @@ impl Ui {
                 // Streaming bulk controls pill + live count (left of recording group).
                 header_count(
                     ui,
-                    streaming_count,
+                    sending_count,
                     total_sources,
-                    palette.stream_accent,
-                    palette,
-                );
+                    if stream_fault {
+                        palette.warning
+                    } else if sending_count > 0 {
+                        palette.stream_accent
+                    } else {
+                        palette.text_secondary
+                    },
+                )
+                .on_hover_text(format!(
+                    "{sending_count} av {total_sources} ljudkällor når servern"
+                ));
                 let (stream_start, stream_stop) = header_pill(ui, "stream-pill", palette, |ui| {
                     let start = with_disabled_reason(
                         icon_button(
@@ -2299,14 +2464,12 @@ impl eframe::App for Ui {
                         let mut open_settings_id = None;
                         let mut stream_toggle: Option<(u64, bool)> = None;
                         let mut record_toggle: Option<(u64, bool)> = None;
-                        ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                        page_scroll(ui, "overview", |ui| {
                                 ui.spacing_mut().item_spacing.y = if narrow { 10.0 } else { 14.0 };
                                 let avail_w = ui.available_width();
-                                let cols = overview_columns(mode, self.settings.sources.len());
+                                let cols = overview_columns(mode, self.settings.sources.len(), avail_w);
                                 if cols > 1 {
-                                    let spacing = 12.0;
+                                    let spacing = OVERVIEW_COLUMN_GAP;
                                     let col_width = ((avail_w - spacing * (cols as f32 - 1.0))
                                         / cols as f32)
                                         .floor()
@@ -2425,10 +2588,7 @@ impl eframe::App for Ui {
                             ..
                         } = &mut self.settings;
                         let source = &mut sources[index];
-                        ScrollArea::vertical()
-                            .id_salt(("source_settings", source_id))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                        page_scroll(ui, ("source_settings", source_id), |ui| {
                                 centered_column(ui, FORM_MAX_WIDTH, |ui| {
                                     if !show_live_control_panel {
                                         let actions = source_card(
@@ -2553,9 +2713,7 @@ impl eframe::App for Ui {
                         let mut changed = false;
                         let mut remove_id: Option<u64> = None;
                         let mut add_new = false;
-                        ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                        page_scroll(ui, "destinations", |ui| {
                                 centered_column(ui, FORM_MAX_WIDTH, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(strong_text(
@@ -2706,7 +2864,7 @@ impl eframe::App for Ui {
                                                     );
                                                     ui.add_space(SPACE_M);
                                                     ui.horizontal_wrapped(|ui| {
-                                                        connection_test_row(
+                                                        connection_test_button(
                                                             ui,
                                                             dest,
                                                             &mut self.connection_tester,
@@ -2733,6 +2891,7 @@ impl eframe::App for Ui {
                                                             },
                                                         );
                                                     });
+                                                    connection_test_result(ui, dest, &self.connection_tester, palette);
                                                 }
 
                                                 if toggle_expand {
@@ -2867,69 +3026,64 @@ fn listener_stats_page(
     }
 
     ui.add_space(SPACE_M);
-    ScrollArea::vertical()
-        .id_salt("listener_stats")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
-            for (destination, target) in destinations.iter().zip(&targets) {
-                card_frame(palette, palette.card_border).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(strong_text(
-                        destination.display_name(),
-                        15.0,
-                        palette.text_primary,
-                    ));
-                    let issue_id = egui::Id::unique(("stats-error", destination.id));
-                    let target = match target {
-                        Ok(target) => target,
-                        Err(error) => {
-                            ui.weak("Statistik saknas");
-                            feedback::condition(ui, issue_id, Some(error));
-                            return;
-                        }
-                    };
-                    ui.weak(format!("{}{}", target.server, target.mount));
-                    let status = stats.status(target);
-                    match &status {
-                        MountStatus::Loading => {
-                            ui.weak("Hämtar statistik…");
-                        }
-                        MountStatus::Unavailable(_) => {
-                            ui.weak("Statistik saknas");
-                        }
-                        MountStatus::Absent => {
-                            ui.weak("Monteringspunkten visas inte i serverns statistik.");
-                        }
-                        MountStatus::Listed(counts) => {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 28.0;
-                                let metrics = [
-                                    ("Lyssnare nu", counts.current),
-                                    ("Lyssnartopp", counts.peak),
-                                ];
-                                for (label, count) in metrics {
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.weak(label);
-                                        let value = count.map_or_else(
-                                            || "—".to_owned(),
-                                            |count| count.to_string(),
-                                        );
-                                        ui.label(strong_text(value, 24.0, palette.text_primary));
-                                    });
-                                }
-                            });
-                        }
+    page_scroll(ui, "listener_stats", |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        for (destination, target) in destinations.iter().zip(&targets) {
+            card_frame(palette, palette.card_border).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(strong_text(
+                    destination.display_name(),
+                    15.0,
+                    palette.text_primary,
+                ));
+                let issue_id = egui::Id::unique(("stats-error", destination.id));
+                let target = match target {
+                    Ok(target) => target,
+                    Err(error) => {
+                        ui.weak("Statistik saknas");
+                        feedback::condition(ui, issue_id, Some(error));
+                        return;
                     }
-                    let reason = match status {
-                        MountStatus::Unavailable(error) => Some(error),
-                        _ => None,
-                    };
-                    feedback::condition(ui, issue_id, reason);
-                });
-            }
-        });
+                };
+                ui.weak(format!("{}{}", target.server, target.mount));
+                let status = stats.status(target);
+                match &status {
+                    MountStatus::Loading => {
+                        ui.weak("Hämtar statistik…");
+                    }
+                    MountStatus::Unavailable(_) => {
+                        ui.weak("Statistik saknas");
+                    }
+                    MountStatus::Absent => {
+                        ui.weak("Monteringspunkten visas inte i serverns statistik.");
+                    }
+                    MountStatus::Listed(counts) => {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 28.0;
+                            let metrics = [
+                                ("Lyssnare nu", counts.current),
+                                ("Lyssnartopp", counts.peak),
+                            ];
+                            for (label, count) in metrics {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.weak(label);
+                                    let value = count
+                                        .map_or_else(|| "—".to_owned(), |count| count.to_string());
+                                    ui.label(strong_text(value, 24.0, palette.text_primary));
+                                });
+                            }
+                        });
+                    }
+                }
+                let reason = match status {
+                    MountStatus::Unavailable(error) => Some(error),
+                    _ => None,
+                };
+                feedback::condition(ui, issue_id, reason);
+            });
+        }
+    });
 }
 
 fn configure_fonts(ctx: &Context) {
@@ -3295,6 +3449,25 @@ fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
             );
         }
+        Icon::Warning => {
+            let stroke = Stroke::new(1.4_f32, color);
+            let top = Pos2::new(c.x, rect.top() + 1.0);
+            let left = Pos2::new(rect.left() + 0.5, rect.bottom() - 1.0);
+            let right = Pos2::new(rect.right() - 0.5, rect.bottom() - 1.0);
+            painter.add(Shape::closed_line(vec![top, right, left], stroke));
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, rect.top() + rect.height() * 0.38),
+                    Pos2::new(c.x, rect.top() + rect.height() * 0.64),
+                ],
+                stroke,
+            );
+            painter.circle_filled(
+                Pos2::new(c.x, rect.top() + rect.height() * 0.79),
+                0.9,
+                color,
+            );
+        }
         Icon::Lock => {
             let body = Rect::from_min_max(
                 Pos2::new(c.x - r * 0.64, c.y - r * 0.08),
@@ -3449,15 +3622,34 @@ fn centered_column(ui: &mut EguiUi, max_width: f32, add_contents: impl FnOnce(&m
     }
 }
 
-fn overview_columns(mode: LayoutMode, source_count: usize) -> usize {
-    if source_count <= 1 {
-        return 1;
-    }
-    if mode == LayoutMode::Wide {
-        2.min(source_count)
+/// Two columns only when each card keeps room for its buttons and status.
+fn overview_columns(mode: LayoutMode, source_count: usize, available_width: f32) -> usize {
+    if mode == LayoutMode::Wide
+        && source_count > 1
+        && (available_width - OVERVIEW_COLUMN_GAP) / 2.0 >= MIN_CARD_WIDTH
+    {
+        2
     } else {
         1
     }
+}
+
+/// Space beside the content that belongs to the scroll bar alone.
+const SCROLL_GUTTER: f32 = 10.0;
+
+/// A vertical scroll area whose bar is drawn in the page margin, not on the cards.
+fn page_scroll(ui: &mut EguiUi, id: impl egui::AsIdSalt, add_contents: impl FnOnce(&mut EguiUi)) {
+    let mut rect = ui.available_rect_before_wrap();
+    rect.max.x += SCROLL_GUTTER;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ScrollArea::vertical()
+            .id_salt(id)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width() - SCROLL_GUTTER);
+                add_contents(ui);
+            });
+    });
 }
 
 fn format_hms(duration: Duration) -> String {
@@ -3478,8 +3670,9 @@ fn lock_badge(ui: &mut EguiUi, text: &str, palette: Palette) {
         .fill(palette.warn_pill_bg)
         .stroke(Stroke::new(1.0_f32, palette.warn_pill_border))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 3))
+        .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = PILL_CONTENT_HEIGHT;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
@@ -3491,6 +3684,21 @@ fn lock_badge(ui: &mut EguiUi, text: &str, palette: Palette) {
                 );
             });
         });
+}
+
+/// Together with margins and border this makes every pill 24 px high.
+const PILL_CONTENT_HEIGHT: f32 = 18.0;
+
+/// Width that `dot_pill` needs for this text.
+fn dot_pill_width(ui: &EguiUi, text: &str) -> f32 {
+    text_width(ui, text, FontId::proportional(FONT_CAPTION)) + 30.0
+}
+
+fn text_width(ui: &EguiUi, text: &str, font: FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+        .size()
+        .x
 }
 
 fn dot_pill(
@@ -3507,6 +3715,7 @@ fn dot_pill(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = PILL_CONTENT_HEIGHT;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 14.0), Sense::hover());
@@ -3531,6 +3740,8 @@ fn wrapping_dot_pill(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
+            // Icon and text are equally high, so one line stays centred.
+            ui.spacing_mut().interact_size.y = 0.0;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 14.0), Sense::hover());
@@ -3541,52 +3752,93 @@ fn wrapping_dot_pill(
         });
 }
 
-fn dismissible_dot_pill(
+/// A warning box with one small button. Returns true when the button is clicked.
+fn notice(ui: &mut EguiUi, text: &str, button: &str, palette: Palette) -> bool {
+    const ICON: f32 = 14.0;
+    const ROW: f32 = 20.0;
+    const GAP: f32 = 8.0;
+    let button = ButtonSpec {
+        icon: None,
+        label: button,
+        enabled: true,
+        variant: ButtonVariant::Neutral,
+        text_color_override: None,
+        height: ROW,
+        font_size: FONT_CAPTION,
+        pad_x: 7.0,
+    };
+    Frame::new()
+        .fill(palette.warn_pill_bg)
+        .stroke(Stroke::new(1.0_f32, palette.warn_pill_border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = ROW;
+            ui.spacing_mut().item_spacing = Vec2::new(GAP, SPACE_S);
+            let font = FontId::proportional(FONT_CAPTION);
+            let button_width = text_width(ui, button.label, font.clone()) + 2.0 * button.pad_x;
+            let beside = ui.available_width() - ICON - button_width - 2.0 * GAP;
+            // In the narrow side panel the text needs the full width.
+            let stacked = beside < 140.0;
+            let text_space = if stacked {
+                ui.available_width() - ICON - GAP
+            } else {
+                beside
+            }
+            .max(1.0);
+            let galley = ui
+                .painter()
+                .layout(text.to_owned(), font, palette.warning, text_space);
+            let one_line = galley.rows.len() == 1;
+            let row = Vec2::new(ui.available_width(), galley.size().y.max(ROW));
+            let align = if one_line { Align::Center } else { Align::Min };
+            let clicked = ui
+                .allocate_ui_with_layout(row, Layout::left_to_right(align), |ui| {
+                    let (icon, _) = ui.allocate_exact_size(Vec2::splat(ICON), Sense::hover());
+                    paint_icon(ui.painter(), icon, Icon::Warning, palette.warning);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_space, galley.size().y),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(text_space);
+                            ui.label(galley);
+                        },
+                    );
+                    !stacked && render_button(ui, button, palette).clicked()
+                })
+                .inner;
+            clicked || (stacked && render_button(ui, button, palette).clicked())
+        })
+        .inner
+}
+
+/// Something that already happened. The operator can dismiss it.
+fn past_notice(ui: &mut EguiUi, id: egui::Id, text: Option<&str>, palette: Palette) {
+    feedback::show_if_needed(ui, id, text, |ui, text| notice(ui, text, "Dölj", palette));
+}
+
+/// A fault that is still there. It can be shortened to `summary` but not hidden,
+/// so that everyone who looks at the screen can see that something is wrong.
+fn ongoing_notice(
     ui: &mut EguiUi,
     id: egui::Id,
     text: Option<&str>,
-    dot_color: Color32,
-    bg: Color32,
-    border: Color32,
-    fg: Color32,
+    summary: &str,
+    palette: Palette,
 ) {
-    feedback::show_if_needed(ui, id, text, |ui, message| {
-        Frame::new()
-            .fill(bg)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(8, 3))
-            .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        let dismissed = ui
-                            .add(
-                                egui::Button::new(RichText::new("Dölj").size(11.0).color(fg))
-                                    .frame(false),
-                            )
-                            .on_hover_text("Dölj meddelandet")
-                            .clicked();
-                        ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(7.0, 14.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 3.2, dot_color);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(message).size(FONT_CAPTION).color(fg),
-                                )
-                                .wrap(),
-                            );
-                        });
-                        dismissed
-                    })
-                    .inner
-                })
-                .inner
-            })
-            .inner
-    });
+    let collapsed = feedback::collapsed(ui.ctx(), id, text);
+    let Some(text) = text else {
+        return;
+    };
+    let (shown, button) = if collapsed {
+        (summary, "Visa")
+    } else {
+        (text, "Visa mindre")
+    };
+    if notice(ui, shown, button, palette) {
+        feedback::set_collapsed(ui.ctx(), id, (!collapsed).then_some(text));
+    }
 }
 
 fn source_status_notices(
@@ -3595,7 +3847,7 @@ fn source_status_notices(
     source: &Source,
     streaming: bool,
     recording: bool,
-    live: &crate::engine::LiveStatus,
+    live: &LiveStatus,
     palette: Palette,
 ) {
     let source_id = egui::Id::unique(("source-feedback", source.id));
@@ -3618,14 +3870,16 @@ fn source_status_notices(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
 
-            dismissible_dot_pill(
+            ongoing_notice(
                 ui,
                 source_id.with(("input", &source.device)),
                 input_hint.as_deref(),
-                palette.warning,
-                palette.warn_pill_bg,
-                palette.warn_pill_border,
-                palette.warning,
+                if source.device.is_empty() {
+                    "Ingen ljudingång vald"
+                } else {
+                    "Inget ljud från ljudingången"
+                },
+                palette,
             );
 
             for (index, target) in live.targets.iter().enumerate() {
@@ -3637,23 +3891,21 @@ fn source_status_notices(
                             wrapping_dot_pill(
                                 ui,
                                 &format!("{} · {status}", target.name),
-                                palette.warning,
-                                palette.warn_pill_bg,
-                                palette.warn_pill_border,
-                                palette.warning,
+                                palette.text_secondary,
+                                palette.pill_bg,
+                                palette.pill_border,
+                                palette.text_secondary,
                             );
                         }
                         None
                     }
                 };
-                dismissible_dot_pill(
+                ongoing_notice(
                     ui,
                     id,
                     problem.as_deref(),
-                    palette.warning,
-                    palette.warn_pill_bg,
-                    palette.warn_pill_border,
-                    palette.warning,
+                    &format!("{} · sänder inte", target.name),
+                    palette,
                 );
                 let gap = target.audio_gap.then(|| {
                     format!(
@@ -3661,15 +3913,7 @@ fn source_status_notices(
                         target.name
                     )
                 });
-                dismissible_dot_pill(
-                    ui,
-                    id.with("audio-gap"),
-                    gap.as_deref(),
-                    palette.warning,
-                    palette.warn_pill_bg,
-                    palette.warn_pill_border,
-                    palette.warning,
-                );
+                past_notice(ui, id.with("audio-gap"), gap.as_deref(), palette);
             }
 
             if !live.record_detail.is_empty() && !recording {
@@ -3698,15 +3942,12 @@ fn source_status_notices(
                     fg,
                 );
             }
-            dismissible_dot_pill(
+            past_notice(
                 ui,
                 source_id.with(("record-gap", live.record_attempt)),
                 live.record_audio_gap
                     .then_some("Inspelning · Delar av ljudet har fallit bort i inspelningen."),
-                palette.warning,
-                palette.warn_pill_bg,
-                palette.warn_pill_border,
-                palette.warning,
+                palette,
             );
         });
     } else {
@@ -3961,14 +4202,13 @@ fn vertical_stereo_meter(ui: &mut EguiUi, levels: &[MeterLevel], palette: Palett
     });
 }
 
-fn connection_test_row(
+fn connection_test_button(
     ui: &mut EguiUi,
     dest: &Destination,
     tester: &mut ConnectionTester,
     palette: Palette,
 ) {
-    let status = tester.status(dest.id);
-    let testing = matches!(status, Some(ConnectionProbeStatus::Testing));
+    let testing = matches!(tester.status(dest.id), Some(ConnectionProbeStatus::Testing));
     let can_test =
         !testing && server_hint(&dest.server).is_none() && mount_hint(&dest.mount).is_none();
     if with_disabled_reason(
@@ -3984,37 +4224,47 @@ fn connection_test_row(
     {
         tester.start(ui.ctx(), dest);
     }
-    match status {
-        Some(ConnectionProbeStatus::Testing) => {
-            ui.spinner();
-            ui.label(
-                RichText::new("Testar…")
-                    .size(FONT_CAPTION)
-                    .color(palette.text_secondary),
-            );
-        }
-        Some(ConnectionProbeStatus::Ok(msg)) => {
-            dot_pill(
-                ui,
-                &msg,
-                palette.stream_accent,
-                palette.stream_pill_bg,
-                palette.stream_active_border,
-                palette.stream_accent,
-            );
-        }
-        Some(ConnectionProbeStatus::Failed(err)) => {
-            dot_pill(
-                ui,
-                &err,
-                palette.danger,
-                palette.danger_pill_bg,
-                palette.danger_pill_border,
-                palette.danger,
-            );
-        }
-        None => {}
+    if testing {
+        ui.spinner();
+        ui.label(
+            RichText::new("Testar…")
+                .size(FONT_CAPTION)
+                .color(palette.text_secondary),
+        );
     }
+}
+
+/// The outcome of the last connection test, on a row of its own because the
+/// messages can be longer than the space beside the buttons.
+fn connection_test_result(
+    ui: &mut EguiUi,
+    dest: &Destination,
+    tester: &ConnectionTester,
+    palette: Palette,
+) {
+    let (message, color, fill, border) = match tester.status(dest.id) {
+        Some(ConnectionProbeStatus::Ok(message)) => (
+            message,
+            palette.stream_accent,
+            palette.stream_pill_bg,
+            palette.stream_active_border,
+        ),
+        Some(ConnectionProbeStatus::Unverified(message)) => (
+            message,
+            palette.warning,
+            palette.warn_pill_bg,
+            palette.warn_pill_border,
+        ),
+        Some(ConnectionProbeStatus::Failed(message)) => (
+            message,
+            palette.danger,
+            palette.danger_pill_bg,
+            palette.danger_pill_border,
+        ),
+        Some(ConnectionProbeStatus::Testing) | None => return,
+    };
+    ui.add_space(SPACE_S);
+    wrapping_dot_pill(ui, &message, color, fill, border, color);
 }
 
 fn paint_arc(
@@ -4058,18 +4308,7 @@ fn paint_focus_ring(painter: &egui::Painter, rect: Rect, corner_radius: u8, pale
     );
 }
 
-fn header_count(
-    ui: &mut EguiUi,
-    active: usize,
-    total: usize,
-    active_color: Color32,
-    palette: Palette,
-) -> egui::Response {
-    let color = if active > 0 {
-        active_color
-    } else {
-        palette.text_secondary
-    };
+fn header_count(ui: &mut EguiUi, active: usize, total: usize, color: Color32) -> egui::Response {
     ui.label(
         RichText::new(format!("{active}/{total}"))
             .monospace()
@@ -4188,6 +4427,7 @@ fn icon_button(
 const BUTTON_ICON_SIZE: f32 = 15.0;
 const BUTTON_ICON_GAP: f32 = 7.0;
 
+#[derive(Clone, Copy)]
 struct ButtonSpec<'a> {
     icon: Option<(Icon, Color32)>,
     label: &'a str,
@@ -4528,7 +4768,8 @@ fn status_pill(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(text.into().size(12.0).color(fg));
+            ui.spacing_mut().interact_size.y = PILL_CONTENT_HEIGHT;
+            ui.horizontal(|ui| ui.label(text.into().size(FONT_CAPTION).color(fg)));
         })
         .response
 }
@@ -4654,6 +4895,7 @@ fn source_card(
     let live = engine.live_status(source.id);
     let resolved = source.resolve_destinations(destinations);
     let count = resolved.len();
+    let stream_state = StreamState::of(&live);
     let show_destinations = |ui: &mut EguiUi| {
         let total = if streaming { live.targets.len() } else { count };
         let noun = if narrow {
@@ -4668,13 +4910,25 @@ fn source_card(
         } else {
             format!("{total} {noun}")
         };
-        let pill = status_pill(
-            ui,
-            label,
-            palette.pill_bg,
-            palette.pill_border,
-            palette.text_secondary,
-        );
+        let incomplete =
+            streaming && matches!(stream_state, StreamState::Partial | StreamState::Lost);
+        let pill = if incomplete {
+            status_pill(
+                ui,
+                label,
+                palette.warn_pill_bg,
+                palette.warn_pill_border,
+                palette.warning,
+            )
+        } else {
+            status_pill(
+                ui,
+                label,
+                palette.pill_bg,
+                palette.pill_border,
+                palette.text_secondary,
+            )
+        };
         if total > 0 {
             pill.on_hover_ui(|ui| {
                 if streaming {
@@ -4696,30 +4950,10 @@ fn source_card(
     };
     let show_activity = |ui: &mut EguiUi| {
         if streaming {
-            let stream_text = if live.connected > 0 {
-                format!("Sänder · {}", format_hms(live.stream_elapsed))
-            } else {
-                "Sändning begärd".to_owned()
-            };
-            dot_pill(
-                ui,
-                &stream_text,
-                palette.stream_accent,
-                palette.stream_pill_bg,
-                palette.stream_active_border,
-                palette.stream_accent,
-            );
+            stream_state.pill(ui, &live, palette);
         }
         if recording {
-            let rec_text = format!("Spelar in · {}", format_hms(live.elapsed));
-            dot_pill(
-                ui,
-                &rec_text,
-                palette.record_accent,
-                palette.record_pill_bg,
-                palette.record_active_border,
-                palette.record_accent,
-            );
+            recording_pill(ui, &live, palette);
         }
         if streaming && narrow {
             show_destinations(ui);
@@ -4728,7 +4962,7 @@ fn source_card(
     let border_color = if recording {
         palette.record_active_border
     } else if streaming {
-        palette.stream_active_border
+        stream_state.border(palette)
     } else {
         palette.card_border
     };
@@ -4872,9 +5106,9 @@ fn source_card(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 let (s_icon, s_label, s_var) = if streaming {
-                    (Icon::Stop, "Sändning", ButtonVariant::StreamActive)
+                    (Icon::Stop, "Stoppa sändning", ButtonVariant::StreamActive)
                 } else {
-                    (Icon::Broadcast, "Sändning", ButtonVariant::Neutral)
+                    (Icon::Broadcast, "Starta sändning", ButtonVariant::Neutral)
                 };
                 if with_disabled_reason(
                     render_button_sized(
@@ -4901,9 +5135,9 @@ fn source_card(
                 }
 
                 let (r_icon, r_label, r_var) = if recording {
-                    (Icon::Stop, "Inspelning", ButtonVariant::RecordActive)
+                    (Icon::Stop, "Stoppa inspelning", ButtonVariant::RecordActive)
                 } else {
-                    (Icon::Record, "Spela in", ButtonVariant::Neutral)
+                    (Icon::Record, "Starta inspelning", ButtonVariant::Neutral)
                 };
                 if with_disabled_reason(
                     render_button_sized(
@@ -4932,19 +5166,35 @@ fn source_card(
             return;
         }
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(strong_text(
-                source.display_name(),
-                FONT_TITLE_M,
-                palette.text_primary,
-            ));
-            crate::guide::tip(ui, "Starta inspelning sparar ljudet på datorn. Starta sändning låter andra lyssna direkt.");
-            show_ready(ui);
-            show_activity(ui);
-
-            if show_settings_button {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action_button(
+        // The status pills move to a row of their own when they do not fit beside
+        // the name, so that they never end up under the settings button.
+        let gap = ui.spacing().item_spacing.x;
+        let mut status_width = 0.0;
+        if streaming {
+            status_width += gap + dot_pill_width(ui, &stream_state.label(&live));
+        }
+        if recording {
+            status_width += gap + dot_pill_width(ui, &recording_label(&live));
+        }
+        if ready {
+            status_width += gap + dot_pill_width(ui, "Redo");
+        }
+        let tip_width = if crate::guide::enabled(ui.ctx()) {
+            gap + 32.0
+        } else {
+            0.0
+        };
+        let title = strong_text(source.display_name(), FONT_TITLE_M, palette.text_primary);
+        let title_width = text_width(
+            ui,
+            source.display_name(),
+            FontId::new(FONT_TITLE_M, FontFamily::Name(STRONG_FONT.into())),
+        );
+        let mut same_row = true;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if show_settings_button
+                    && action_button(
                         ui,
                         Icon::Settings,
                         "Inställningar",
@@ -4954,12 +5204,28 @@ fn source_card(
                         palette,
                     )
                     .clicked()
-                    {
-                        actions.open_settings = true;
+                {
+                    actions.open_settings = true;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let space = ui.available_width() - tip_width;
+                    same_row = ready || title_width + status_width <= space;
+                    let title_space = if same_row { space - status_width } else { space };
+                    ui.scope(|ui| {
+                        ui.set_max_width(title_space.max(40.0));
+                        ui.add(egui::Label::new(title).truncate());
+                    });
+                    crate::guide::tip(ui, "Starta inspelning sparar ljudet på datorn. Starta sändning låter andra lyssna direkt.");
+                    show_ready(ui);
+                    if same_row {
+                        show_activity(ui);
                     }
                 });
-            }
+            });
         });
+        if !same_row {
+            ui.horizontal_wrapped(|ui| show_activity(ui));
+        }
 
         let (sep_rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -5003,6 +5269,10 @@ fn source_card(
                 palette,
                 &mut actions,
             );
+            // Never let the count cover the buttons.
+            if ui.available_size_before_wrap().x < dot_pill_width(ui, "00/00 destinationer") {
+                ui.end_row();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), show_destinations);
         });
     });
@@ -5833,8 +6103,9 @@ fn source_settings(
                             });
                             ui.add_space(SPACE_S);
                             ui.horizontal_wrapped(|ui| {
-                                connection_test_row(ui, dest, connection_tester, palette);
+                                connection_test_button(ui, dest, connection_tester, palette);
                             });
+                            connection_test_result(ui, dest, connection_tester, palette);
                         }
                     });
 
@@ -7100,7 +7371,7 @@ mod tests {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.set_height(36.0);
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let rec_count = header_count(ui, 1, 3, palette.record_accent, palette);
+                            let rec_count = header_count(ui, 1, 3, palette.record_accent);
                             let (rec_start, rec_stop) =
                                 header_pill(ui, "record-pill", palette, |ui| {
                                     let start = icon_button(
@@ -7124,7 +7395,7 @@ mod tests {
                                     (start, stop)
                                 });
                             ui.add_space(6.0);
-                            let str_count = header_count(ui, 2, 3, palette.stream_accent, palette);
+                            let str_count = header_count(ui, 2, 3, palette.stream_accent);
                             let (str_start, str_stop) =
                                 header_pill(ui, "stream-pill", palette, |ui| {
                                     let start = icon_button(
@@ -7966,7 +8237,7 @@ mod tests {
     }
 
     #[test]
-    fn centered_column_inside_scroll_area_expands_full_content_height() {
+    fn centered_column_inside_scroll_area_expands_label_content_height() {
         let ctx = Context::default();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 400.0))),
@@ -7991,6 +8262,219 @@ mod tests {
             content_height >= 1000.0,
             "centered_column inside ScrollArea should preserve full scrollable content height, got {content_height}"
         );
+    }
+
+    fn live(connected: usize, problems: &[bool]) -> LiveStatus {
+        LiveStatus {
+            present: true,
+            connected,
+            targets: problems
+                .iter()
+                .enumerate()
+                .map(|(index, problem)| crate::engine::TargetStatus {
+                    destination_id: index as u64 + 1,
+                    name: format!("Mål {}", index + 1),
+                    detail: if *problem {
+                        OutputStatus::Problem("Servern svarar inte.".into())
+                    } else {
+                        OutputStatus::Progress("Ansluter…".into())
+                    },
+                    sending: !problem && connected > 0,
+                    audio_gap: false,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn shown_texts(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stream_state_reports_what_the_servers_receive() {
+        for (connected, problems, state, label) in [
+            (0, &[false, false][..], StreamState::Connecting, "Ansluter…"),
+            (
+                2,
+                &[false, false],
+                StreamState::Sending,
+                "Sänder · 00:00:00",
+            ),
+            (
+                1,
+                &[false, true],
+                StreamState::Partial,
+                "Sänder till 1 av 2 · 00:00:00",
+            ),
+            (
+                0,
+                &[true, true],
+                StreamState::Lost,
+                "Ingen sändning · försöker igen",
+            ),
+        ] {
+            let live = live(connected, problems);
+            assert_eq!(StreamState::of(&live), state);
+            assert_eq!(state.label(&live), label);
+        }
+    }
+
+    #[test]
+    fn ongoing_faults_can_be_shortened_but_never_hidden() {
+        let ctx = Context::default();
+        configure_fonts(&ctx);
+        let engine = crate::engine::tests::test_engine();
+        let source = Source {
+            device: "mic-1".into(),
+            ..Source::default()
+        };
+        let palette = Palette::for_theme(true);
+        let fault = live(0, &[true]);
+        let healthy = live(1, &[false]);
+        let show = |ui: &mut EguiUi, live: &LiveStatus| {
+            source_status_notices(ui, &engine, &source, true, false, live, palette);
+        };
+        let full = "Mål 1 · Servern svarar inte.";
+        let short = "Mål 1 · sänder inte";
+        let texts =
+            |live: &LiveStatus| shown_texts(&run_ui(&ctx, Default::default(), |ui| show(ui, live)));
+
+        click_button(&ctx, "Visa mindre", |ui| show(ui, &fault));
+        let collapsed = texts(&fault);
+        assert!(collapsed.iter().any(|t| t == short), "{collapsed:?}");
+        assert!(!collapsed.iter().any(|t| t == full || t == "Dölj"));
+
+        click_button(&ctx, "Visa", |ui| show(ui, &fault));
+        assert!(texts(&fault).iter().any(|t| t == full));
+
+        // A fault that comes back after recovering is shown in full again.
+        click_button(&ctx, "Visa mindre", |ui| show(ui, &fault));
+        assert!(texts(&healthy).is_empty());
+        assert!(texts(&fault).iter().any(|t| t == full));
+    }
+
+    #[test]
+    fn one_line_notices_are_centred_and_long_ones_grow() {
+        let ctx = Context::default();
+        configure_fonts(&ctx);
+        let palette = Palette::for_theme(true);
+        for (text, width, one_line) in [
+            ("Välj en ljudingång.", 600.0, true),
+            (
+                "Anslutningen till Icecast bröts. Kontrollera nätverket och destinationen.",
+                208.0,
+                false,
+            ),
+        ] {
+            let mut rect = Rect::NOTHING;
+            let output = run_ui(&ctx, Default::default(), |ui| {
+                rect = ui
+                    .scope(|ui| {
+                        ui.set_max_width(width);
+                        notice(ui, text, "Visa mindre", palette);
+                    })
+                    .response
+                    .rect;
+            });
+            assert!(rect.width() <= width + 1.0, "{rect:?}");
+            let label = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(rect.contains_rect(label), "{label:?} outside {rect:?}");
+            if one_line {
+                assert!((rect.height() - 30.0).abs() <= 1.0, "{rect:?}");
+                assert!((label.center().y - rect.center().y).abs() <= 2.0);
+            } else {
+                assert!(rect.height() > 60.0);
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_buttons_say_whether_they_start_or_stop() {
+        let ctx = Context::default();
+        configure_fonts(&ctx);
+        let engine = crate::engine::tests::test_engine();
+        let source = Source::default();
+        engine.update(std::slice::from_ref(&source));
+        for (active, expected) in [
+            (false, ["Starta sändning", "Starta inspelning"]),
+            (true, ["Stoppa sändning", "Stoppa inspelning"]),
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 600.0))),
+                ..Default::default()
+            };
+            let output = run_ui(&ctx, input, |ui| {
+                source_card(
+                    ui,
+                    &engine,
+                    &source,
+                    &[],
+                    active,
+                    active,
+                    true,
+                    true,
+                    Palette::for_theme(true),
+                );
+            });
+            let texts = shown_texts(&output);
+            for label in expected {
+                assert!(texts.iter().any(|t| t == label), "{label} in {texts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn status_and_button_text_is_readable_in_both_themes() {
+        fn luminance(color: Color32) -> f32 {
+            let channel = |value: u8| {
+                let value = f32::from(value) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+        }
+        for dark in [true, false] {
+            let p = Palette::for_theme(dark);
+            for (name, text, background) in [
+                ("primary", p.text_primary, p.card_bg),
+                ("secondary", p.text_secondary, p.card_bg),
+                ("secondary pill", p.text_secondary, p.pill_bg),
+                ("tab", p.tab_active_fg, p.tab_active_bg),
+                ("stream button", Color32::WHITE, p.stream_active_bg),
+                ("stream hover", Color32::WHITE, p.stream_active_hover),
+                ("record button", Color32::WHITE, p.record_active_bg),
+                ("record hover", Color32::WHITE, p.record_active_hover),
+                ("stream pill", p.stream_accent, p.stream_pill_bg),
+                ("stream count", p.stream_accent, p.header_bg),
+                ("record pill", p.record_accent, p.record_pill_bg),
+                ("record count", p.record_accent, p.header_bg),
+                ("warning pill", p.warning, p.warn_pill_bg),
+                ("warning count", p.warning, p.header_bg),
+                ("danger pill", p.danger, p.danger_pill_bg),
+            ] {
+                let (a, b) = (luminance(text), luminance(background));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 4.5, "{name}, dark={dark}: {ratio:.2}");
+            }
+        }
     }
 
     #[test]
@@ -8028,10 +8512,12 @@ mod tests {
 
     #[test]
     fn overview_scales_to_two_columns_in_wide_mode() {
-        assert_eq!(overview_columns(LayoutMode::Wide, 1), 1);
-        assert_eq!(overview_columns(LayoutMode::Wide, 3), 2);
-        assert_eq!(overview_columns(LayoutMode::Standard, 4), 1);
-        assert_eq!(overview_columns(LayoutMode::Narrow, 4), 1);
+        assert_eq!(overview_columns(LayoutMode::Wide, 1, 1000.0), 1);
+        assert_eq!(overview_columns(LayoutMode::Wide, 3, 1000.0), 2);
+        // Beside the live panel an 1110 px window only leaves room for one column.
+        assert_eq!(overview_columns(LayoutMode::Wide, 3, 794.0), 1);
+        assert_eq!(overview_columns(LayoutMode::Standard, 4, 1000.0), 1);
+        assert_eq!(overview_columns(LayoutMode::Narrow, 4, 1000.0), 1);
     }
 
     #[test]

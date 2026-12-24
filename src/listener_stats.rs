@@ -170,25 +170,31 @@ impl ListenerStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionProbeStatus {
     Testing,
+    /// The server answered and accepted the login.
     Ok(String),
+    /// The server answered, but something could not be confirmed.
+    Unverified(String),
     Failed(String),
 }
 
 #[derive(Default)]
 pub struct ConnectionTester {
-    pending: HashMap<u64, Receiver<Result<String, String>>>,
-    results: HashMap<u64, Result<String, String>>,
+    pending: HashMap<u64, Receiver<ConnectionProbeStatus>>,
+    results: HashMap<u64, ConnectionProbeStatus>,
 }
 
 impl ConnectionTester {
     pub fn poll(&mut self) {
-        let finished: Vec<(u64, Result<String, String>)> = self
+        let finished: Vec<(u64, ConnectionProbeStatus)> = self
             .pending
             .iter()
             .filter_map(|(&id, rx)| match rx.try_recv() {
                 Ok(res) => Some((id, res)),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some((id, Err("Testet avbröts".to_owned()))),
+                Err(TryRecvError::Disconnected) => Some((
+                    id,
+                    ConnectionProbeStatus::Failed("Testet avbröts.".to_owned()),
+                )),
             })
             .collect();
         for (id, res) in finished {
@@ -208,17 +214,29 @@ impl ConnectionTester {
             Ok(target) => target,
             Err(error) => {
                 self.pending.remove(&dest_id);
-                self.results.insert(dest_id, Err(error.to_owned()));
+                self.results
+                    .insert(dest_id, ConnectionProbeStatus::Failed(error.to_owned()));
                 return;
             }
         };
+        if let Some(reason) = crate::output::username_hint(&dest.user) {
+            self.pending.remove(&dest_id);
+            self.results
+                .insert(dest_id, ConnectionProbeStatus::Failed(reason.to_owned()));
+            return;
+        }
+        let user = match dest.user.trim() {
+            "" => "source".to_owned(),
+            user => user.to_owned(),
+        };
+        let password = dest.password.clone();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.results.remove(&dest_id);
         match std::thread::Builder::new()
             .name("icecast-probe".into())
             .spawn(move || {
-                let res = probe_server(&target.server);
+                let res = probe_server(&target, &user, &password);
                 if tx.send(res).is_ok() {
                     ctx.request_repaint();
                 }
@@ -229,7 +247,9 @@ impl ConnectionTester {
             Err(_) => {
                 self.results.insert(
                     dest_id,
-                    Err("Kunde inte starta anslutningstestet".to_owned()),
+                    ConnectionProbeStatus::Failed(
+                        "Kunde inte starta anslutningstestet.".to_owned(),
+                    ),
                 );
             }
         }
@@ -239,10 +259,7 @@ impl ConnectionTester {
         if self.pending.contains_key(&dest_id) {
             return Some(ConnectionProbeStatus::Testing);
         }
-        self.results.get(&dest_id).map(|res| match res {
-            Ok(msg) => ConnectionProbeStatus::Ok(msg.clone()),
-            Err(err) => ConnectionProbeStatus::Failed(err.clone()),
-        })
+        self.results.get(&dest_id).cloned()
     }
 }
 
@@ -298,36 +315,60 @@ pub(crate) fn probe_server_id_from_json(body: &[u8]) -> Option<String> {
     parse_probe_server_id(body)
 }
 
-fn probe_server(server: &str) -> Result<String, String> {
-    let client = public_client().map_err(|_| "Kunde inte starta HTTP-klienten".to_owned())?;
-    let started = Instant::now();
-    let status_url = format!("{server}/status-json.xsl");
-    let response = client.get(&status_url).send().map_err(|error| {
-        if error.is_timeout() {
-            "Servern svarade inte i tid".to_owned()
-        } else {
-            "Kunde inte ansluta till servern".to_owned()
+/// Checks the server and then the login, without disturbing a running stream.
+fn probe_server(target: &StatsTarget, user: &str, password: &str) -> ConnectionProbeStatus {
+    use ConnectionProbeStatus::{Failed, Ok as Verified, Unverified};
+    const UNREACHABLE: &str = "Servern kunde inte nås. Kontrollera adressen och nätverket.";
+
+    let Ok(client) = public_client() else {
+        return Failed("Kunde inte starta anslutningstestet.".into());
+    };
+    let status_url = format!("{}/status-json.xsl", target.server);
+    let response = match client.get(&status_url).send() {
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => {
+            return Failed("Servern svarade inte i tid. Försök igen om en stund.".into());
         }
-    })?;
-    let latency_ms = started.elapsed().as_millis();
-    let code = response.status();
-    if code.is_success() {
+        Err(_) => return Failed(UNREACHABLE.into()),
+    };
+    let status = response.status();
+    let mut icecast = response
+        .headers()
+        .get(reqwest::header::SERVER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("icecast"));
+    if status.is_success() {
         let mut body = Vec::new();
         let _ = DeadlineReader::new(response, REQUEST_TIMEOUT)
             .take(MAX_RESPONSE_BYTES)
             .read_to_end(&mut body);
-        if let Some(name) = parse_probe_server_id(&body) {
-            return Ok(format!("{name} nåddes ({latency_ms} ms)"));
-        }
-        return Ok(format!("Servern nåddes ({latency_ms} ms)"));
+        icecast |= parse_probe_server_id(&body).is_some();
     }
-    if code.as_u16() == 404 || code.as_u16() == 403 {
-        return Ok(format!(
-            "Servern svarade (HTTP {}, {latency_ms} ms)",
-            code.as_u16()
-        ));
+    if status.is_redirection() {
+        return Unverified(
+            "Servern omdirigerar till en annan adress. Ange den slutliga serveradressen.".into(),
+        );
     }
-    Err(format!("Servern returnerade HTTP {}", code.as_u16()))
+    if !icecast {
+        // Do not send the password to something that does not look like Icecast.
+        return Unverified(
+            "Servern svarar, men det verkar inte vara en Icecast-server. Kontrollera adressen."
+                .into(),
+        );
+    }
+
+    // Icecast checks the login before it looks at the rest of this request. With
+    // no `mode` it then answers 400, so a stream on the mount is left untouched.
+    let mount = target.mount.replace('&', "%26").replace('+', "%2B");
+    let response = client
+        .get(format!("{}/admin/metadata?mount={mount}", target.server))
+        .basic_auth(user, Some(password))
+        .send();
+    match response.map(|response| response.status().as_u16()) {
+        Ok(200 | 400) => Verified("Servern svarar och inloggningen fungerar.".into()),
+        Ok(401) => Failed("Fel användarnamn eller lösenord.".into()),
+        _ => Unverified("Servern svarar, men inloggningen kunde inte kontrolleras.".into()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -671,6 +712,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(worker.join().unwrap().unwrap()["/live"].current, Some(3));
+    }
+
+    #[test]
+    #[ignore = "requires local TCP access"]
+    fn connection_test_checks_the_login_only_on_icecast_servers() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let run = |server_header: &str, password: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = StatsTarget {
+                server: format!("http://{}", listener.local_addr().unwrap()),
+                mount: "/a+b&c".into(),
+            };
+            let server_header = server_header.to_owned();
+            let worker = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for connection in listener.incoming() {
+                    let mut connection = connection.unwrap();
+                    let request: Vec<String> = BufReader::new(&connection)
+                        .lines()
+                        .map_while(Result::ok)
+                        .take_while(|line| !line.is_empty())
+                        .collect();
+                    if request.is_empty() {
+                        break;
+                    }
+                    let code = if request[0].starts_with("GET /admin/") {
+                        // source:ratt
+                        if request
+                            .iter()
+                            .any(|l| l.ends_with("Basic c291cmNlOnJhdHQ="))
+                        {
+                            "400 Bad Request"
+                        } else {
+                            "401 Unauthorized"
+                        }
+                    } else {
+                        "200 OK"
+                    };
+                    write!(
+                        connection,
+                        "HTTP/1.1 {code}\r\nServer: {server_header}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .unwrap();
+                    requests.push(request);
+                }
+                requests
+            });
+            let result = probe_server(&target, "source", password);
+            // An empty connection tells the server that the test is finished.
+            drop(std::net::TcpStream::connect(
+                target.server.trim_start_matches("http://"),
+            ));
+            (result, worker.join().unwrap())
+        };
+
+        let (result, requests) = run("Icecast 2.4.4", "ratt");
+        assert!(matches!(result, ConnectionProbeStatus::Ok(_)), "{result:?}");
+        assert!(requests[1][0].starts_with("GET /admin/metadata?mount=/a%2Bb%26c "));
+
+        let (result, _) = run("Icecast 2.4.4", "fel");
+        assert_eq!(
+            result,
+            ConnectionProbeStatus::Failed("Fel användarnamn eller lösenord.".into())
+        );
+
+        let (result, requests) = run("nginx", "ratt");
+        assert!(matches!(result, ConnectionProbeStatus::Unverified(_)));
+        assert_eq!(requests.len(), 1, "the password must not be sent");
     }
 
     #[test]
