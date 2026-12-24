@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+// Opening every device to list its formats is slow, so reuse the answer for a while.
+const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 const BUFFER_MILLISECONDS: usize = 250;
 
@@ -17,6 +19,7 @@ pub struct Capture {
     devices: BTreeMap<String, InputDevice>,
     streams: BTreeMap<String, InputStream>,
     last_scan: Option<Instant>,
+    probed: HashMap<String, Instant>,
     retry_after: BTreeMap<String, Instant>,
     pub issues: HashMap<String, &'static str>,
     pub scan_issue: Option<&'static str>,
@@ -49,6 +52,7 @@ struct AudioRing {
     capacity: usize,
     read_at: AtomicUsize,
     written_at: AtomicUsize,
+    largest_push: AtomicUsize,
     // Readers may be cloned, so serialize their consumption. The producer never locks.
     reader_lock: Mutex<()>,
 }
@@ -60,6 +64,7 @@ impl Capture {
             devices: BTreeMap::new(),
             streams: BTreeMap::new(),
             last_scan: None,
+            probed: HashMap::new(),
             retry_after: BTreeMap::new(),
             issues: HashMap::new(),
             scan_issue: None,
@@ -68,6 +73,7 @@ impl Capture {
 
     pub fn force_scan(&mut self) {
         self.last_scan = None;
+        self.probed.clear();
     }
 
     pub fn devices(&self) -> Vec<(String, String, usize)> {
@@ -114,7 +120,7 @@ impl Capture {
             .is_none_or(|last| now.duration_since(last) >= POLL_INTERVAL)
         {
             self.last_scan = Some(now);
-            self.scan();
+            self.scan(wanted, now);
         }
 
         for id in wanted {
@@ -137,7 +143,7 @@ impl Capture {
         }
     }
 
-    fn scan(&mut self) {
+    fn scan(&mut self, wanted: &[String], now: Instant) {
         let devices = match self.host.devices() {
             Ok(devices) => devices,
             Err(error) => {
@@ -148,22 +154,37 @@ impl Capture {
         self.scan_issue = None;
 
         let mut found = BTreeMap::new();
+        let mut probed = HashMap::new();
         for device in devices {
             let Ok(id) = device.id() else {
                 continue;
             };
             let id = id.to_string();
-            if found.contains_key(&id) {
+            if probed.contains_key(&id) {
                 continue;
             }
+            let last_probe = self.probed.get(&id).copied();
 
             // ALSA may refuse a second open for probing while we already capture.
             if self.streams.contains_key(&id)
                 && let Some(input) = self.devices.remove(&id)
             {
+                probed.insert(id.clone(), last_probe.unwrap_or(now));
                 found.insert(id, input);
                 continue;
             }
+
+            // A wanted device that is not open yet may just have become available.
+            if let Some(at) = last_probe
+                && !probe_due(at, now, wanted.contains(&id))
+            {
+                probed.insert(id.clone(), at);
+                if let Some(input) = self.devices.remove(&id) {
+                    found.insert(id, input);
+                }
+                continue;
+            }
+            probed.insert(id.clone(), now);
 
             // Some hosts can provide the default even if listing supported formats fails.
             let configs = input_configs(
@@ -190,6 +211,7 @@ impl Capture {
         self.streams.retain(|id, _| found.contains_key(id));
         self.issues.retain(|id, _| found.contains_key(id));
         self.devices = found;
+        self.probed = probed;
     }
 
     pub fn readers(&self) -> HashMap<String, Reader> {
@@ -198,6 +220,10 @@ impl Capture {
             .map(|(id, stream)| (id.clone(), stream.reader.clone()))
             .collect()
     }
+}
+
+fn probe_due(last: Instant, now: Instant, waiting: bool) -> bool {
+    waiting || now.duration_since(last) >= PROBE_INTERVAL
 }
 
 fn input_error_hint(kind: ErrorKind) -> &'static str {
@@ -231,6 +257,18 @@ impl Reader {
         self.channels
     }
 
+    /// Frames to queue before playback starts, so that a full callback period
+    /// can pass without an underrun. Ordinary periods fit in the usual 30 ms.
+    pub fn prebuffer_frames(&self) -> usize {
+        let rate = self.rate as usize;
+        let normal = rate * 30 / 1000;
+        let period = self.ring.largest_push.load(Ordering::Relaxed);
+        if period <= 2 * normal {
+            return normal;
+        }
+        (period + rate / 50).min(self.ring.capacity * 3 / 4)
+    }
+
     pub fn queued_frames(&self) -> Option<usize> {
         let _reader = self.ring.reader_lock.lock().ok()?;
         let read = self.ring.read_at.load(Ordering::Relaxed);
@@ -258,6 +296,7 @@ impl AudioRing {
             capacity,
             read_at: AtomicUsize::new(0),
             written_at: AtomicUsize::new(0),
+            largest_push: AtomicUsize::new(0),
             reader_lock: Mutex::new(()),
         }
     }
@@ -273,7 +312,9 @@ impl AudioRing {
         let written = self.written_at.load(Ordering::Relaxed);
         let read = self.read_at.load(Ordering::Acquire);
         let available = self.capacity - written.wrapping_sub(read);
-        let frames = (input.len() / self.channels).min(available);
+        let received = input.len() / self.channels;
+        self.largest_push.fetch_max(received, Ordering::Relaxed);
+        let frames = received.min(available);
         let start = written & (self.capacity - 1);
         let first = frames.min(self.capacity - start) * self.channels;
         let offset = start * self.channels;
@@ -346,10 +387,24 @@ fn input_configs(
         (
             std::cmp::Reverse(config.channels()),
             config.sample_rate().abs_diff(preferred_rate),
+            format_rank(config.sample_format()),
         )
     });
     configs.dedup();
     configs
+}
+
+/// ALSA lists 8-bit formats first, so rank by how much of the signal survives.
+fn format_rank(format: SampleFormat) -> u8 {
+    match format {
+        SampleFormat::F32 => 0,
+        SampleFormat::F64 => 1,
+        SampleFormat::I32 | SampleFormat::U32 => 2,
+        SampleFormat::I24 | SampleFormat::U24 => 3,
+        SampleFormat::I64 | SampleFormat::U64 => 4,
+        SampleFormat::I16 | SampleFormat::U16 => 5,
+        _ => 6,
+    }
 }
 
 fn pcm(format: SampleFormat) -> bool {
@@ -486,15 +541,15 @@ pub(crate) fn fuzz_push_i16(reader: &Reader, samples: &[i16]) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{AudioRing, Reader, input_configs};
+    use super::{AudioRing, POLL_INTERVAL, PROBE_INTERVAL, Reader, input_configs, probe_due};
     use cpal::{
         SampleFormat, SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
     };
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Instant};
 
     pub(crate) fn synthetic_reader(channels: usize, rate: u32) -> Reader {
         Reader {
-            ring: Arc::new(AudioRing::new(channels, 8192)),
+            ring: Arc::new(AudioRing::new(channels, 16_384)),
             channels,
             rate,
         }
@@ -529,6 +584,49 @@ pub(crate) mod tests {
                 stereo,
             ]
         );
+    }
+
+    #[test]
+    fn input_selection_never_prefers_eight_bit_audio_over_better_formats() {
+        let buffer = SupportedBufferSize::Unknown;
+        let range = |format| SupportedStreamConfigRange::new(64, 48_000, 48_000, buffer, format);
+        // The default has fewer channels, and ALSA lists the narrow formats first.
+        let configs = input_configs(
+            Some(SupportedStreamConfig::new(
+                2,
+                48_000,
+                buffer,
+                SampleFormat::F32,
+            )),
+            [
+                SampleFormat::I8,
+                SampleFormat::U8,
+                SampleFormat::I16,
+                SampleFormat::I24,
+                SampleFormat::I32,
+                SampleFormat::F32,
+            ]
+            .map(range),
+        );
+        let formats: Vec<_> = configs.iter().map(|c| c.sample_format()).collect();
+        assert_eq!(
+            formats[..4],
+            [
+                SampleFormat::F32,
+                SampleFormat::I32,
+                SampleFormat::I24,
+                SampleFormat::I16
+            ]
+        );
+    }
+
+    #[test]
+    fn devices_are_probed_again_when_waiting_or_after_the_interval() {
+        let start = Instant::now();
+        let soon = start + POLL_INTERVAL;
+        assert!(!probe_due(start, soon, false));
+        assert!(probe_due(start, soon, true));
+        assert!(probe_due(start, start + PROBE_INTERVAL, false));
     }
 
     #[test]

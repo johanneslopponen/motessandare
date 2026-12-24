@@ -324,6 +324,17 @@ impl SaveState {
     }
 }
 
+/// A double-click must not start an output and stop it again straight away.
+trait ToggleResponse {
+    fn toggled(&self) -> bool;
+}
+
+impl ToggleResponse for egui::Response {
+    fn toggled(&self) -> bool {
+        self.clicked() && !self.double_clicked() && !self.triple_clicked()
+    }
+}
+
 pub struct Ui {
     saved_recordings: VecDeque<crate::recording_dialog::SavedRecording>,
     recording_errors: VecDeque<String>,
@@ -468,6 +479,10 @@ impl Ui {
         let name = source.display_name().to_owned();
         self.engine
             .set_stream(source, &self.settings.destinations, start);
+        if start && !self.engine.streaming(source_id) {
+            // The reason is logged by sync_issue_events.
+            return;
+        }
         self.log_event(
             EventSeverity::Stream,
             if start {
@@ -1173,7 +1188,7 @@ impl Ui {
                     stream_enabled,
                     stream_reason,
                 )
-                .clicked()
+                .toggled()
                 {
                     toggle_stream = true;
                 }
@@ -1201,7 +1216,7 @@ impl Ui {
                     record_enabled,
                     record_reason,
                 )
-                .clicked()
+                .toggled()
                 {
                     toggle_record = true;
                 }
@@ -1351,6 +1366,12 @@ impl Ui {
     }
 
     fn save(&mut self) {
+        // After a failed load the settings are empty defaults. Saving them would
+        // replace the user's real file and delete its stored passwords.
+        if self.load_error.is_some() {
+            self.save_state = SaveState::Idle;
+            return;
+        }
         match settings_save(&self.settings) {
             Ok(()) => {
                 self.close_blocked = false;
@@ -1373,7 +1394,13 @@ impl Ui {
             self.hidden_settings_error = None;
             self.save();
         }
-        if ctx.input_mut(|input| input.consume_shortcut(&NEW_SOURCE_SHORTCUT)) {
+        let held = ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key, repeat: true, .. }
+                    if *key == NEW_SOURCE_SHORTCUT.logical_key)
+            })
+        });
+        if ctx.input_mut(|input| input.consume_shortcut(&NEW_SOURCE_SHORTCUT)) && !held {
             self.add_source();
         }
     }
@@ -1576,7 +1603,9 @@ impl Ui {
                 if !selected {
                     self.settings.theme = pref;
                     apply_theme_preference(ui.ctx(), pref);
-                    self.save_state.changed(Instant::now());
+                    if self.load_error.is_none() {
+                        self.save_state.changed(Instant::now());
+                    }
                 }
                 ui.close();
             }
@@ -1978,6 +2007,41 @@ impl Ui {
         }
     }
 
+    /// Asks before a close request stops live outputs, and saves pending changes.
+    /// Runs from `App::logic`, which eframe also calls while the window is hidden.
+    fn guard_close_and_save(&mut self, ctx: &Context) {
+        let closing = ctx.input(|input| input.viewport().close_requested());
+        let blocked =
+            closing && guard_active_close(ctx, self.close_confirmed, self.has_active_outputs());
+        if blocked && self.confirm_stop.is_none() {
+            self.confirm_stop = Some(StopConfirm::Close {
+                discard_changes: false,
+            });
+        }
+        let closing = closing && !blocked;
+        // eframe repeats the close request until a hidden window is shown again.
+        // Do not retry a failed save, and its possible keyring prompt, every time.
+        let failed_while_hidden = self.close_blocked
+            && matches!(self.save_state, SaveState::Failed(_))
+            && window_hidden(ctx);
+        if (self.save_state.due(Instant::now()) || (closing && self.save_state.dirty()))
+            && !failed_while_hidden
+        {
+            self.save();
+        }
+        let unsaved = closing && self.save_state.dirty();
+        if unsaved {
+            self.hidden_settings_error = None;
+            self.close_confirmed = false;
+            self.close_blocked = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if (blocked || unsaved) && window_hidden(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
     fn has_active_outputs(&self) -> bool {
         self.settings
             .sources
@@ -1987,8 +2051,29 @@ impl Ui {
 }
 
 impl eframe::App for Ui {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.connection_tester.poll();
+        self.sync_issue_events();
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            self.collect_recordings();
+        }
+        self.guard_close_and_save(ctx);
+        // Keep running while the window is hidden and `ui` is not called.
+        if let SaveState::Pending(deadline) = self.save_state {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        }
+        if self.has_active_outputs() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Finish recordings first, since saving may wait for a keyring prompt.
         let errors = self.engine.shutdown();
+        // Quitting from the macOS menu skips the close request that normally saves.
+        if matches!(self.save_state, SaveState::Pending(_)) {
+            self.save();
+        }
         if !errors.is_empty() {
             rfd::MessageDialog::new()
                 .set_title("Fel när inspelningen skulle sparas")
@@ -2004,12 +2089,7 @@ impl eframe::App for Ui {
         let screen_width = ctx.content_rect().width();
         let mode = LayoutMode::from_width(screen_width);
 
-        self.connection_tester.poll();
-        self.sync_issue_events();
-
-        let closing = ctx.input(|input| input.viewport().close_requested());
-        if !closing {
-            self.collect_recordings();
+        if !ctx.input(|input| input.viewport().close_requested()) {
             self.handle_shortcuts(&ctx);
         }
 
@@ -2681,13 +2761,6 @@ impl eframe::App for Ui {
                 }
             });
 
-        let guard_close =
-            closing && guard_active_close(&ctx, self.close_confirmed, self.has_active_outputs());
-        if guard_close {
-            self.confirm_stop = Some(StopConfirm::Close {
-                discard_changes: false,
-            });
-        }
         if self.confirm_stop.is_some() {
             self.stop_confirm_modal(&ctx, palette);
         } else if let Some(recording) = self.saved_recordings.front_mut() {
@@ -2698,17 +2771,11 @@ impl eframe::App for Ui {
             self.undo_toast_overlay(&ctx, palette);
         }
 
-        let closing = closing && !guard_close;
-        let now = Instant::now();
-        if self.save_state.due(now) || (closing && self.save_state.dirty()) {
-            self.save();
-            if closing && self.save_state.dirty() {
-                self.hidden_settings_error = None;
-                self.close_confirmed = false;
-                self.close_blocked = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            }
+        // Include edits made in the same frame as the close request.
+        if matches!(self.save_state, SaveState::Pending(_)) {
+            self.guard_close_and_save(&ctx);
         }
+        let now = Instant::now();
         let mut repaint_after = self.repaint_interval();
         if let Some(toast) = &self.undo_toast {
             if let Some(remaining) = UNDO_TOAST_DURATION.checked_sub(toast.created_at.elapsed()) {
@@ -2743,6 +2810,10 @@ fn settings_error_detail(ui: &mut EguiUi, error: &str, hidden: &mut Option<Strin
     } else if ui.small_button("Visa felmeddelandet").clicked() {
         *hidden = None;
     }
+}
+
+fn window_hidden(ctx: &Context) -> bool {
+    ctx.input(|input| input.viewport().visible() == Some(false))
 }
 
 fn guard_active_close(ctx: &Context, confirmed: bool, active: bool) -> bool {
@@ -4824,7 +4895,7 @@ fn source_card(
                     stream_enabled,
                     stream_reason,
                 )
-                .clicked()
+                .toggled()
                 {
                     actions.set_stream = Some(!streaming);
                 }
@@ -4853,7 +4924,7 @@ fn source_card(
                     record_enabled,
                     record_reason,
                 )
-                .clicked()
+                .toggled()
                 {
                     actions.set_record = Some(!recording);
                 }
@@ -4968,7 +5039,7 @@ fn source_output_controls(
         stream_enabled,
         stream_reason,
     )
-    .clicked()
+    .toggled()
     {
         actions.set_stream = Some(!streaming);
     }
@@ -4995,7 +5066,7 @@ fn source_output_controls(
         record_enabled,
         record_reason,
     )
-    .clicked()
+    .toggled()
     {
         actions.set_record = Some(!recording);
     }
@@ -6663,6 +6734,93 @@ mod tests {
     }
 
     #[test]
+    fn failed_load_never_overwrites_settings_with_defaults() {
+        let ctx = Context::default();
+        let mut app = Ui::from_settings(
+            Err("Nyckelringen är låst".into()),
+            crate::engine::tests::test_engine(),
+            None,
+        );
+        // `save` would touch the real settings file here if the guard were missing,
+        // so check that no code path leaves anything to save.
+        let palette = Palette::for_theme(false);
+        click_button(&ctx, "Mörkt", |ui| app.theme_menu_contents(ui, palette));
+        assert_eq!(app.settings.theme, ThemePreference::Dark);
+        assert!(!app.save_state.dirty());
+    }
+
+    #[test]
+    fn hidden_window_close_is_blocked_and_restores_the_window_while_live() {
+        let ctx = Context::default();
+        let source = Source {
+            id: 1,
+            ..Default::default()
+        };
+        let mut app = Ui::from_settings(
+            Ok(Settings {
+                sources: vec![source.clone()],
+                ..Default::default()
+            }),
+            crate::engine::tests::test_engine(),
+            None,
+        );
+        app.engine.set_test_recording(1);
+        let mut input = egui::RawInput::default();
+        let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.minimized = Some(true);
+        viewport.events.push(egui::ViewportEvent::Close);
+
+        let output = ctx.run_logic(&input, |ctx| app.guard_close_and_save(ctx));
+        let commands = &output.viewport_commands[&egui::ViewportId::ROOT];
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+        assert!(matches!(app.confirm_stop, Some(StopConfirm::Close { .. })));
+
+        app.close_confirmed = true;
+        let output = ctx.run_logic(&input, |ctx| app.guard_close_and_save(ctx));
+        assert!(
+            output
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .is_none_or(|c| !c.contains(&egui::ViewportCommand::CancelClose))
+        );
+    }
+
+    #[test]
+    fn double_clicking_a_start_button_counts_as_one_click() {
+        let ctx = Context::default();
+        let button = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(50.0));
+        let mut toggles = 0;
+        for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+            let pos = button.center();
+            let input = egui::RawInput {
+                time: Some(1.0 + step as f64 * 0.05),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            if step == 0 {
+                // Let egui learn where the widget is before the first press.
+                let _ = run_ui(&ctx, Default::default(), |ui| {
+                    ui.interact(button, egui::Id::unique("toggle"), Sense::click());
+                });
+            }
+            let _ = run_ui(&ctx, input, |ui| {
+                let response = ui.interact(button, egui::Id::unique("toggle"), Sense::click());
+                toggles += usize::from(response.toggled());
+            });
+        }
+        assert_eq!(toggles, 1);
+    }
+
+    #[test]
     fn close_dialog_only_discards_unsaved_changes_when_confirmed() {
         let ctx = Context::default();
         configure_fonts(&ctx);
@@ -6702,13 +6860,15 @@ mod tests {
         );
         let press_shortcut = |app: &mut Ui| {
             let input = egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: NEW_SOURCE_SHORTCUT.logical_key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: NEW_SOURCE_SHORTCUT.modifiers,
-                }],
+                events: [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key: NEW_SOURCE_SHORTCUT.logical_key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: NEW_SOURCE_SHORTCUT.modifiers,
+                    })
+                    .to_vec(),
                 ..Default::default()
             };
             let _ = run_ui(&ctx, input, |ui| app.handle_shortcuts(ui.ctx()));

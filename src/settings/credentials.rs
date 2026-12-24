@@ -329,24 +329,26 @@ pub(super) fn load(path: &Path, store: &impl Store) -> Result<Settings, String> 
     };
     let (settings, previous, upgrade) = hydrate(stored, store)?;
     if upgrade {
-        commit(path, &settings, previous.as_deref(), store)?;
+        commit(path, &settings, previous.as_deref(), None, store)?;
     }
     Ok(settings)
 }
 
 pub(super) fn save(path: &Path, settings: &Settings, store: &impl Store) -> Result<(), String> {
     let _lock = lock(path)?;
-    let previous = read_settings(path)?
-        .map(|stored| hydrate(stored, store))
-        .transpose()?
-        .and_then(|(_, previous, _)| previous);
-    commit(path, settings, previous.as_deref(), store)
+    let Some(stored) = read_settings(path)? else {
+        return commit(path, settings, None, None, store);
+    };
+    let (current, previous, upgrade) = hydrate(stored, store)?;
+    let current = (!upgrade).then_some(&current);
+    commit(path, settings, previous.as_deref(), current, store)
 }
 
 fn commit(
     path: &Path,
     settings: &Settings,
     previous: Option<&str>,
+    current: Option<&Settings>,
     store: &impl Store,
 ) -> Result<(), String> {
     #[derive(Serialize)]
@@ -362,7 +364,31 @@ fn commit(
             dest.server = server;
         }
     }
-    let account = if safe.destinations.iter().any(|d| !d.password.is_empty()) {
+    // Leave the credential store alone when only other settings have changed.
+    let reused = previous.filter(|_| {
+        current.is_some_and(|current| {
+            let key = |d: &Destination| {
+                (
+                    d.id,
+                    d.server.clone(),
+                    d.mount.clone(),
+                    d.user.clone(),
+                    d.password.clone(),
+                )
+            };
+            safe.destinations
+                .iter()
+                .map(key)
+                .eq(current.destinations.iter().map(key))
+                && safe.destinations.iter().any(|d| !d.password.is_empty())
+        })
+    });
+    let account = if let Some(account) = reused {
+        for dest in &mut safe.destinations {
+            dest.password.clear();
+        }
+        Some(account.to_owned())
+    } else if safe.destinations.iter().any(|d| !d.password.is_empty()) {
         let credentials = safe
             .destinations
             .iter_mut()
@@ -385,12 +411,16 @@ fn commit(
         settings: safe,
     };
     if let Err(error) = write_settings(path, &protected) {
-        if let Some(new) = &protected.credential_account {
+        if let Some(new) = &protected.credential_account
+            && reused.is_none()
+        {
             store.remove(new);
         }
         return Err(error);
     }
-    if let Some(old) = previous {
+    if let Some(old) = previous
+        && reused.is_none()
+    {
         store.remove(old);
     }
     Ok(())

@@ -16,6 +16,8 @@ use std::{
 const RATE: usize = 48_000;
 pub(super) const BLOCK_DURATION: Duration = Duration::from_millis(10);
 pub(crate) const FRAMES: usize = RATE * BLOCK_DURATION.as_millis() as usize / 1000;
+// Positive full scale in integer formats is just below 1.0.
+const CLIP_LEVEL: f32 = 0.9999;
 type Devices = Vec<(String, String, usize)>;
 
 struct Stream {
@@ -62,7 +64,7 @@ impl ChannelMeter {
     pub(crate) fn update(&mut self, peak: f32) {
         let peak = if peak.is_finite() { peak.max(0.0) } else { 0.0 };
         self.level.signal = peak.max(self.level.signal * 0.93);
-        self.level.clipped |= peak >= 1.0;
+        self.level.clipped |= peak >= CLIP_LEVEL;
         if peak >= self.level.held {
             self.level.held = peak;
             self.hold_remaining = Duration::from_millis(1500);
@@ -405,6 +407,13 @@ impl Engine {
         }
     }
 
+    /// Registers a recorder that stays active without starting FFmpeg.
+    #[cfg(test)]
+    pub(crate) fn set_test_recording(&self, source_id: u64) {
+        let mut mixer = self.mixer.lock().unwrap();
+        mixer.sessions.entry(source_id).or_default().recorder = Some(Output::idle_for_test());
+    }
+
     pub fn shutdown(&mut self) -> Vec<String> {
         if self.stop.swap(true, Ordering::AcqRel) {
             return Vec::new();
@@ -432,7 +441,7 @@ impl Engine {
         sessions.clear();
         let recordings = std::mem::take(finalizing);
         drop(mixer);
-        output::wait_for_shutdown();
+        output::wait_for_shutdown(recordings.iter().map(|(_, output)| output));
         recordings
             .into_iter()
             .filter_map(|(name, output)| {
@@ -639,15 +648,16 @@ impl Converter {
             };
         }
         let queued = reader.queued_frames()?;
+        let prebuffer = reader.prebuffer_frames();
         if !self.ready {
-            if queued < rate as usize * 30 / 1000 {
+            if queued < prebuffer {
                 return None;
             }
             self.ready = true;
         }
         let step = rate as f64 / RATE as f64;
         // Gently recover excess latency after scheduling delays.
-        let step = if queued > rate as usize / 12 {
+        let step = if queued > (rate as usize / 12).max(prebuffer + rate as usize / 20) {
             step * 1.002
         } else if queued < rate as usize / 60 {
             step * 0.999
@@ -775,7 +785,10 @@ pub(crate) mod tests {
                 [value, -value]
             })
             .collect();
-        feed(&reader, &samples);
+        // Hardware delivers many small callbacks, not everything at once.
+        for callback in samples.chunks(500) {
+            feed(&reader, callback);
+        }
 
         let mut converter = Converter::default();
         for block_index in 0..2 {
@@ -789,6 +802,26 @@ pub(crate) mod tests {
                 assert_eq!(frame[1], -frame[0]);
             }
         }
+    }
+
+    #[test]
+    fn large_hardware_blocks_play_without_recurring_gaps() {
+        // 4096 frames at 48 kHz (85 ms) is a common ALSA default.
+        let reader = synthetic_reader(1, 48_000);
+        let mut converter = Converter::default();
+        let (mut fed, mut silent) = (0, 0);
+        for tick in 1..=6_000 {
+            while fed + 4096 <= tick * FRAMES {
+                feed(&reader, &[0.5; 4096]);
+                fed += 4096;
+            }
+            if let Some(block) = converter.pull(&reader)
+                && tick > 100
+            {
+                silent += block.samples.iter().filter(|s| **s == 0.0).count();
+            }
+        }
+        assert_eq!(silent, 0);
     }
 
     #[test]
@@ -1100,7 +1133,9 @@ pub(crate) mod tests {
             let pattern: Vec<f32> = (0..3000)
                 .map(|i| if i % 2 == 0 { -f32::MAX } else { f32::MAX })
                 .collect();
-            feed(&reader, &pattern);
+            for callback in pattern.chunks(500) {
+                feed(&reader, callback);
+            }
             let block = Converter::default().pull(&reader).unwrap();
             assert!(block.samples.iter().all(|s| s.is_finite()));
         }

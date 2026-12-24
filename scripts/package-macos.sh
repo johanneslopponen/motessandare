@@ -80,7 +80,7 @@ fetch "ffmpeg-$ffmpeg.tar.xz" 7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c111223
 
 encoder="$work/ffmpeg-$ffmpeg/ffmpeg"
 check_binary() {
-    lipo -verify_arch arm64 "$1"
+    lipo "$1" -verify_arch arm64
     otool -L "$1" | awk 'NR > 1 && $1 !~ /^\/(System\/Library|usr\/lib)\// {
         print "Oväntat externt bibliotek: " $1 > "/dev/stderr"; bad = 1
     } END { exit bad }'

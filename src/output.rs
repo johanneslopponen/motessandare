@@ -26,11 +26,19 @@ const POLL: Duration = Duration::from_millis(50);
 const RETRY_DELAY: Duration = Duration::from_secs(3);
 const STALL_TIMEOUT: Duration = Duration::from_secs(12);
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(8);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 // FFmpeg can stop reading stdin while it waits for the Icecast handshake.
 // Keep the mixer's audio in order for as long as we allow a blocked write.
 const STREAM_QUEUE_BLOCKS: usize = STALL_TIMEOUT
     .as_millis()
     .div_ceil(BLOCK_DURATION.as_millis()) as usize;
+
+// A slow disk or a delayed FFmpeg start must not cost audio that cannot be recreated.
+const RECORD_QUEUE_BLOCKS: usize = STREAM_QUEUE_BLOCKS;
+
+// On macOS a pipe is briefly inheritable, so two simultaneous starts could leak one
+// encoder's stdin into another and keep its recording from being finalized.
+static SPAWN: Mutex<()> = Mutex::new(());
 
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -39,7 +47,7 @@ struct WorkerGuard(Arc<State>);
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         self.0.finished.store(true, Release);
-        ACTIVE_WORKERS.fetch_sub(1, Relaxed);
+        ACTIVE_WORKERS.fetch_sub(1, Release);
     }
 }
 
@@ -89,7 +97,7 @@ impl Output {
     pub fn record(settings: &Recording, name: &str, channels: u16) -> Self {
         let settings = settings.clone();
         let name = name.to_owned();
-        Self::start(128, move |receiver, state| {
+        Self::start(RECORD_QUEUE_BLOCKS, move |receiver, state| {
             run_record(&settings, &name, channels, receiver, &state);
         })
     }
@@ -123,6 +131,12 @@ impl Output {
             sender: Some(sender),
             state,
         }
+    }
+
+    /// Stays active until it is stopped.
+    #[cfg(test)]
+    pub(crate) fn idle_for_test() -> Self {
+        Self::start(1, |receiver, _| while receiver.recv().is_ok() {})
     }
 
     pub fn push(&self, pcm: &[f32]) {
@@ -176,10 +190,21 @@ impl Drop for Output {
     }
 }
 
-/// Call after dropping the outputs, so FFmpeg can write recording trailers on exit.
-pub fn wait_for_shutdown() {
-    let deadline = Instant::now() + FINALIZE_TIMEOUT + Duration::from_secs(2);
-    while ACTIVE_WORKERS.load(Relaxed) > 0 && Instant::now() < deadline {
+/// Call after stopping the outputs, so FFmpeg can write recording trailers on exit.
+/// Streams have nothing left to save, and one that is still connecting cannot be
+/// interrupted, so they only get a short time to disconnect.
+pub fn wait_for_shutdown<'a>(recordings: impl IntoIterator<Item = &'a Output>) {
+    let recordings: Vec<_> = recordings.into_iter().collect();
+    let started = Instant::now();
+    while ACTIVE_WORKERS.load(Acquire) > 0 {
+        let limit = if recordings.iter().all(|output| output.finished()) {
+            DISCONNECT_TIMEOUT
+        } else {
+            FINALIZE_TIMEOUT + Duration::from_secs(2)
+        };
+        if started.elapsed() >= limit {
+            break;
+        }
         thread::sleep(POLL);
     }
 }
@@ -601,14 +626,45 @@ fn run_record(
         None,
         channels,
     );
-    match result.and_then(|_| verify_recording_path(&path, &identity)) {
+    let result = result
+        .and_then(|_| flush_recording(identity.as_file()))
+        .and_then(|_| verify_recording_path(&path, &identity));
+    match result {
         Ok(()) => {
             state.set_status(format!("Sparad · {filename}"));
             *state.saved_file.lock().unwrap() = Some(path);
         }
         Err(error) => {
-            state.set_problem(format!("{error} Filnamn: {filename}"));
+            // FFmpeg never started or wrote nothing: leave no empty file behind.
+            let empty = identity.as_file().metadata().is_ok_and(|m| m.len() == 0);
+            if empty
+                && verify_recording_path(&path, &identity).is_ok()
+                && fs::remove_file(&path).is_ok()
+            {
+                state.set_problem(error);
+            } else {
+                state.set_problem(format!("{error} Filnamn: {filename}"));
+            }
         }
+    }
+}
+
+/// The operator may unplug the disk as soon as the recording is reported as saved.
+fn flush_recording(file: &fs::File) -> Result<(), String> {
+    match file.sync_all() {
+        // Some network file systems cannot flush on request.
+        Err(error)
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Err(format!(
+                "Inspelningen kunde inte skrivas klart. {}",
+                crate::feedback::file_hint(&error)
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -872,7 +928,13 @@ fn encode(
     upload: Option<&StreamUpload>,
     channels: u16,
 ) -> (Receiver<Vec<f32>>, Result<(), String>) {
-    let mut child = match command.spawn() {
+    let spawned = {
+        let _spawning = SPAWN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        command.spawn()
+    };
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             let message = match error.kind() {
