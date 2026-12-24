@@ -72,6 +72,22 @@ pub fn show_if_needed(
     }
 }
 
+/// Whether an ongoing fault is shown in its short form. Like a dismissal, this
+/// belongs to one cause and is forgotten when the fault changes or clears.
+pub fn collapsed(ctx: &Context, id: Id, text: Option<&str>) -> bool {
+    !visible(ctx, id, text) && text.is_some()
+}
+
+/// Collapses the fault with this text, or expands it again with `None`.
+pub fn set_collapsed(ctx: &Context, id: Id, text: Option<&str>) {
+    ctx.data_mut(|data| match text {
+        Some(text) => {
+            data.insert_temp(id, Id::unique(text));
+        }
+        None => data.remove::<Id>(id),
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
