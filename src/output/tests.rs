@@ -159,7 +159,7 @@ fn records_four_formats_and_reconnects_without_interrupting_other_outputs() {
     for recording in &mut recordings {
         recording.stop();
     }
-    wait_for_shutdown();
+    wait_for_shutdown(&recordings);
     assert_eq!(opus_connections, 2, "{stream_status:?}");
     assert_eq!(mp3_connections, 1, "{stream_status:?}");
 
@@ -421,7 +421,7 @@ fn reports_recording_folder_failure_without_returning_a_saved_path() {
         ..Recording::default()
     };
     let recording = Output::record(&settings, "Sal", 1);
-    wait_for_shutdown();
+    wait_for_shutdown([]);
     assert!(recording.finished());
     assert!(
         recording
@@ -467,7 +467,7 @@ fn finalizes_queued_stereo_audio_and_reports_its_full_duration() {
         recording.push(&input);
     }
     recording.stop();
-    wait_for_shutdown();
+    wait_for_shutdown([&recording]);
     assert!(recording.finished());
     let path = recording.recording_result().unwrap();
 

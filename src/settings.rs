@@ -357,6 +357,8 @@ fn path() -> PathBuf {
     } else {
         env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
+            // The XDG specification says to ignore empty and relative values.
+            .filter(|path| path.is_absolute())
             .unwrap_or_else(|| home().join(".config"))
     };
     base.join("Mötessändare").join("sources.json")
@@ -424,6 +426,11 @@ fn write_settings(path: &std::path::Path, value: &impl Serialize) -> Result<(), 
         return Err("Inställningarna är för stora för att spara.".into());
     }
     file.persist(path).map_err(|err| file_error(err.error))?;
+    // The old credentials are removed next, so the rename must survive a power loss.
+    #[cfg(unix)]
+    if let Ok(directory) = fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
     Ok(())
 }
 
@@ -438,6 +445,44 @@ mod tests {
 
     fn save_test_settings(path: &Path, settings: &Settings) -> Result<(), String> {
         credentials::save(path, settings, &TestStore)
+    }
+
+    #[test]
+    fn unrelated_changes_leave_the_stored_credentials_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sources.json");
+        let account = || {
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            json["credential_account"].as_str().map(str::to_owned)
+        };
+        let mut settings = Settings {
+            destinations: vec![Destination {
+                id: 1,
+                password: "hemligt".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        save_test_settings(&path, &settings).unwrap();
+        let first = account().unwrap();
+
+        settings.theme = ThemePreference::Dark;
+        save_test_settings(&path, &settings).unwrap();
+        assert_eq!(account().unwrap(), first);
+        assert!(!fs::read_to_string(&path).unwrap().contains("hemligt"));
+        assert_eq!(load_test_settings(&path).unwrap(), settings);
+
+        settings.destinations[0].password = "nytt".into();
+        save_test_settings(&path, &settings).unwrap();
+        assert_ne!(account().unwrap(), first);
+        assert!(TestStore.get(&first).is_err());
+        assert_eq!(load_test_settings(&path).unwrap(), settings);
+
+        settings.destinations[0].password.clear();
+        save_test_settings(&path, &settings).unwrap();
+        assert_eq!(account(), None);
+        assert_eq!(load_test_settings(&path).unwrap(), settings);
     }
 
     #[test]

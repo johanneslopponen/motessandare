@@ -246,6 +246,31 @@ impl ConnectionTester {
     }
 }
 
+/// Reqwest restarts its timeout for every read, so a server that sends one byte
+/// at a time could otherwise keep a request alive indefinitely.
+struct DeadlineReader<R> {
+    inner: R,
+    deadline: Instant,
+}
+
+impl<R: Read> DeadlineReader<R> {
+    fn new(inner: R, timeout: Duration) -> Self {
+        Self {
+            inner,
+            deadline: Instant::now() + timeout,
+        }
+    }
+}
+
+impl<R: Read> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.inner.read(buf)
+    }
+}
+
 fn public_client() -> reqwest::Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .timeout(REQUEST_TIMEOUT)
@@ -288,7 +313,9 @@ fn probe_server(server: &str) -> Result<String, String> {
     let code = response.status();
     if code.is_success() {
         let mut body = Vec::new();
-        let _ = response.take(MAX_RESPONSE_BYTES).read_to_end(&mut body);
+        let _ = DeadlineReader::new(response, REQUEST_TIMEOUT)
+            .take(MAX_RESPONSE_BYTES)
+            .read_to_end(&mut body);
         if let Some(name) = parse_probe_server_id(&body) {
             return Ok(format!("{name} nåddes ({latency_ms} ms)"));
         }
@@ -323,7 +350,10 @@ fn fetch(url: &str) -> ServerResult {
             "Icecast-servern kunde inte nås. Kontrollera nätverket och serveradressen under Destinationer."
         }
     })?;
-    read_response(response.status(), response)
+    read_response(
+        response.status(),
+        DeadlineReader::new(response, REQUEST_TIMEOUT),
+    )
 }
 
 pub(crate) fn read_response(status: reqwest::StatusCode, response: impl Read) -> ServerResult {
@@ -641,6 +671,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(worker.join().unwrap().unwrap()["/live"].current, Some(3));
+    }
+
+    #[test]
+    fn trickled_responses_stop_at_the_deadline() {
+        struct Trickle;
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                buf[0] = b' ';
+                Ok(1)
+            }
+        }
+        let started = Instant::now();
+        let body = DeadlineReader::new(Trickle, Duration::from_millis(50));
+        assert!(read_response(reqwest::StatusCode::OK, body).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
